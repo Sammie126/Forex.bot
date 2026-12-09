@@ -1,10 +1,10 @@
 """
-Forex strategy-picker bot (v2)
-------------------------------
-For each pair: walk-forward backtest several strategies (optimize on the older
-70% of data, validate on the newest 30%), pick the best out-of-sample strategy,
-and send a trade setup + chart to Telegram when it fires.
-Also sends a "bot is running" status report daily and on every manual run.
+Forex swing bot (v3)
+--------------------
+For each pair on DAILY and 4-HOUR candles: walk-forward backtest 8 strategies
+(optimize on the older 70% of data, validate on the newest 30%), pick the best
+out-of-sample strategy, and send a setup + chart to Telegram when it fires on a
+freshly closed candle. Also sends a status report daily and on manual runs.
 
 pip install yfinance pandas numpy requests matplotlib
 Env vars: TG_TOKEN, TG_CHAT_ID
@@ -23,14 +23,19 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD", "EURJPY", "GBPJPY"]
-INTERVAL, PERIOD = "1h", "730d"
-BARS_PER_YEAR = 24 * 252
-COST = 0.00008
+
+# timeframe settings
+TF = {
+    "1d": {"label": "Daily", "delta": pd.Timedelta("1D"), "bpy": 252,     "min_bars": 800},
+    "4h": {"label": "4H",    "delta": pd.Timedelta("4h"), "bpy": 252 * 6, "min_bars": 1500},
+}
+COST = 0.00008              # per position change, fraction of price (~spread+slippage)
 TRAIN_FRAC = 0.7
-MIN_TRADES, MIN_PF = 10, 1.2
-SL_ATR, TP_ATR = 1.5, 3.0
-SEND_ALL = False
-HEARTBEAT_HOUR_UTC = 7          # daily status message hour (UTC)
+MIN_TRADES = 10
+MIN_PF = 1.1                # <-- pass mark (profit factor) on unseen data. Raise to be stricter.
+SL_ATR, TP_ATR = 2.0, 4.0   # stop / target in ATRs (RR 1:2)
+FRESH_MIN = 60              # only alert if the signal candle closed within this many minutes
+HEARTBEAT_HOUR_UTC = 8      # daily status message hour
 SCAN_EVERY_SEC = 3600
 STATE_FILE = "sent_state.json"
 
@@ -40,16 +45,36 @@ log = logging.getLogger("bot")
 
 
 # ---------- data ----------
-def load(pair):
-    df = yf.download(f"{pair}=X", period=PERIOD, interval=INTERVAL,
-                     progress=False, auto_adjust=True)
+def _clean(df):
     if df is None or df.empty:
         return None
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     df.columns = [c.lower() for c in df.columns]
-    df = df[["open", "high", "low", "close"]].dropna()
-    return df.iloc[:-1]  # drop the still-forming candle
+    return df[["open", "high", "low", "close"]].dropna()
+
+
+def closed_only(df, delta, now):
+    """Keep only fully closed candles."""
+    return df[df.index + delta <= now]
+
+
+def load(pair, now):
+    out = {}
+    sym = f"{pair}=X"
+    # daily
+    d = _clean(yf.download(sym, period="max", interval="1d", progress=False, auto_adjust=True))
+    if d is not None:
+        d.index = pd.DatetimeIndex(d.index).tz_localize(None).normalize().tz_localize("UTC")
+        out["1d"] = closed_only(d, TF["1d"]["delta"], now).tail(3000)
+    # 4h (built from 1h)
+    h = _clean(yf.download(sym, period="730d", interval="1h", progress=False, auto_adjust=True))
+    if h is not None:
+        idx = pd.DatetimeIndex(h.index)
+        h.index = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+        h4 = h.resample("4h").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
+        out["4h"] = closed_only(h4, TF["4h"]["delta"], now)
+    return out
 
 
 # ---------- indicators ----------
@@ -74,7 +99,7 @@ def state(long_e, short_e, flat):
     return p.ffill().fillna(0)
 
 
-# ---------- strategies ----------
+# ---------- strategies: each returns position series (+1 / 0 / -1) ----------
 def ema_cross(df, fast, slow):
     return np.sign(ema(df.close, fast) - ema(df.close, slow))
 
@@ -96,17 +121,42 @@ def donchian(df, n):
     hi, lo = df.high.rolling(n).max().shift(), df.low.rolling(n).min().shift()
     return state(df.close > hi, df.close < lo, pd.Series(False, index=df.index))
 
+def trend_pullback(df, tn, n, thr):
+    """Buy dips in an uptrend, sell rallies in a downtrend."""
+    e, r = ema(df.close, tn), rsi(df.close, n)
+    up, dn = df.close > e, df.close < e
+    flat = (up != up.shift()) | ((r >= 60) & (r.shift() < 60)) | ((r <= 40) & (r.shift() > 40))
+    return state(up & (r < thr), dn & (r > 100 - thr), flat)
+
+def trend_breakout(df, tn, bn):
+    """Only take breakouts that go with the bigger trend."""
+    e = ema(df.close, tn)
+    hi, lo = df.high.rolling(bn).max().shift(), df.low.rolling(bn).min().shift()
+    up = df.close > e
+    return state((df.close > hi) & up, (df.close < lo) & ~up, up != up.shift())
+
+def ma_bounce(df, n):
+    """Price pulls back to the moving average in a trend and bounces."""
+    f, s = ema(df.close, n), ema(df.close, n * 3)
+    up = f > s
+    long_e = up & (df.low <= f) & (df.close > f)
+    short_e = ~up & (df.high >= f) & (df.close < f)
+    return state(long_e, short_e, up != up.shift())
+
 STRATEGIES = {
-    "EMA Cross":      (ema_cross, [(f, s) for f in (8, 12, 20) for s in (26, 50, 100)]),
-    "MACD":           (macd, [(12, 26, 9), (8, 21, 5), (19, 39, 9)]),
-    "RSI Reversion":  (rsi_reversion, list(itertools.product((7, 14, 21), (20, 25, 30)))),
-    "Bollinger Rev.": (bollinger_reversion, list(itertools.product((20, 30, 50), (2.0, 2.5, 3.0)))),
-    "Donchian Break": (donchian, [(n,) for n in (20, 40, 60, 100)]),
+    "EMA Cross":        (ema_cross, [(f, s) for f in (8, 12, 20) for s in (26, 50, 100)]),
+    "MACD":             (macd, [(12, 26, 9), (8, 21, 5), (19, 39, 9)]),
+    "RSI Reversion":    (rsi_reversion, list(itertools.product((7, 14, 21), (20, 25, 30)))),
+    "Bollinger Rev.":   (bollinger_reversion, list(itertools.product((20, 30, 50), (2.0, 2.5, 3.0)))),
+    "Donchian Break":   (donchian, [(n,) for n in (20, 40, 60, 100)]),
+    "Trend Pullback":   (trend_pullback, list(itertools.product((50, 100, 200), (14,), (30, 35, 40)))),
+    "Trend Breakout":   (trend_breakout, list(itertools.product((50, 100, 200), (10, 20, 40)))),
+    "MA Bounce":        (ma_bounce, [(n,) for n in (10, 20, 30)]),
 }
 
 
 # ---------- backtest ----------
-def backtest(df, pos):
+def backtest(df, pos, bpy):
     pos = pos.reindex(df.index).fillna(0)
     held = pos.shift().fillna(0)
     ret = held * df.close.pct_change().fillna(0)
@@ -114,13 +164,12 @@ def backtest(df, pos):
     gains, losses = ret[ret > 0].sum(), -ret[ret < 0].sum()
     eq = (1 + ret).cumprod()
     entries = ((pos != 0) & (pos != pos.shift())).sum()
-    # win rate per trade
     tid = (held != held.shift()).cumsum()
     m = held != 0
     pnl = ret[m].groupby(tid[m]).sum()
     win = float((pnl > 0).mean()) if len(pnl) else 0.0
     return {
-        "sharpe": ret.mean() / ret.std() * np.sqrt(BARS_PER_YEAR) if ret.std() > 0 else 0,
+        "sharpe": ret.mean() / ret.std() * np.sqrt(bpy) if ret.std() > 0 else 0,
         "pf": gains / losses if losses > 0 else (np.inf if gains > 0 else 0),
         "ret": eq.iloc[-1] - 1,
         "dd": (eq / eq.cummax() - 1).min(),
@@ -129,29 +178,32 @@ def backtest(df, pos):
     }
 
 
-def best_for_pair(df):
+def best_for_pair(df, bpy):
     split = df.index[int(len(df) * TRAIN_FRAC)]
-    best = None
+    best, closest = None, None
     for name, (fn, grid) in STRATEGIES.items():
         cand = None
         for params in grid:
             pos = fn(df, *params)
-            tr = backtest(df[df.index < split], pos)
+            tr = backtest(df[df.index < split], pos, bpy)
             if tr["trades"] >= MIN_TRADES and (cand is None or tr["sharpe"] > cand[0]["sharpe"]):
                 cand = (tr, params, pos)
         if cand is None:
             continue
         _, params, pos = cand
-        te = backtest(df[df.index >= split], pos)
+        te = backtest(df[df.index >= split], pos, bpy)
+        rec = {"name": name, "params": params, "test": te, "train": cand[0], "pos": pos}
+        if closest is None or te["sharpe"] > closest["test"]["sharpe"]:
+            closest = rec
         if te["trades"] < MIN_TRADES or te["pf"] < MIN_PF or te["sharpe"] <= 0:
             continue
         if best is None or te["sharpe"] > best["test"]["sharpe"]:
-            best = {"name": name, "params": params, "test": te, "train": cand[0], "pos": pos}
-    return best
+            best = rec
+    return best, closest
 
 
 # ---------- chart ----------
-def make_chart(pair, df, cur, entry, sl, tp, n=100):
+def make_chart(pair, label, tf, df, cur, entry, sl, tp, n=100):
     d = df.iloc[-n:]
     x = np.arange(len(d))
     fig, ax = plt.subplots(figsize=(8, 4.8), dpi=130)
@@ -164,21 +216,22 @@ def make_chart(pair, df, cur, entry, sl, tp, n=100):
     ax.bar(x, body, bottom=np.minimum(d.open.values, d.close.values), color=cols, width=0.7)
 
     dp = 3 if "JPY" in pair else 5
-    for val, label, c in ((tp, "TP", "#26a69a"), (entry, "Entry", "#4fc3f7"), (sl, "SL", "#ef5350")):
+    for val, name, c in ((tp, "TP", "#26a69a"), (entry, "Entry", "#4fc3f7"), (sl, "SL", "#ef5350")):
         ax.hlines(val, -1, len(d) + 0.5, colors=c, linestyles="--", linewidth=1, alpha=0.9)
-        ax.text(len(d) + 1.5, val, f"{label} {val:.{dp}f}", color=c, va="center", fontsize=8)
+        ax.text(len(d) + 1.5, val, f"{name} {val:.{dp}f}", color=c, va="center", fontsize=8)
 
     lo = min(d.low.min(), sl, tp); hi = max(d.high.max(), sl, tp)
     pad = (hi - lo) * 0.05
     ax.set_ylim(lo - pad, hi + pad)
     ax.set_xlim(-1, len(d) + 14)
+    fmt = "%d %b %y" if tf == "1d" else "%d %b %H:%M"
     ticks = list(range(0, len(d), 20))
     ax.set_xticks(ticks)
-    ax.set_xticklabels([d.index[i].strftime("%d %b %H:%M") for i in ticks], color="#cccccc", fontsize=7)
+    ax.set_xticklabels([d.index[i].strftime(fmt) for i in ticks], color="#cccccc", fontsize=7)
     ax.tick_params(colors="#cccccc", labelsize=7)
     for s in ax.spines.values():
         s.set_color("#333333")
-    ax.set_title(f"{pair} {INTERVAL} - {'BUY' if cur == 1 else 'SELL'} setup", color="white", fontsize=11)
+    ax.set_title(f"{pair} {label} - {'BUY' if cur == 1 else 'SELL'} setup", color="white", fontsize=11)
     fig.tight_layout()
     buf = io.BytesIO()
     fig.savefig(buf, format="png", facecolor=bg)
@@ -188,17 +241,20 @@ def make_chart(pair, df, cur, entry, sl, tp, n=100):
 
 
 # ---------- setup + telegram ----------
-def build_setup(pair, df, best):
+def build_setup(pair, tf, df, best, now):
+    cfg = TF[tf]
     pos = best["pos"]
     cur, prev = int(pos.iloc[-1]), int(pos.iloc[-2])
-    if cur == 0 or (cur == prev and not SEND_ALL):
+    bar_close = df.index[-1] + cfg["delta"]
+    fresh = (now - bar_close) <= pd.Timedelta(minutes=FRESH_MIN)
+    if cur == 0 or cur == prev or not fresh:
         return None
     price, a = df.close.iloc[-1], atr(df).iloc[-1]
     dp = 3 if "JPY" in pair else 5
     sl = price - cur * SL_ATR * a
     tp = price + cur * TP_ATR * a
     t = best["test"]
-    text = (f"<b>{'🟢 BUY' if cur == 1 else '🔴 SELL'} {pair}</b> ({INTERVAL})\n"
+    text = (f"<b>{'🟢 BUY' if cur == 1 else '🔴 SELL'} {pair}</b> ({cfg['label']} swing)\n"
             f"Strategy: {best['name']} {best['params']}\n"
             f"Entry: {price:.{dp}f}\nSL: {sl:.{dp}f}\nTP: {tp:.{dp}f}  (RR 1:{TP_ATR / SL_ATR:.1f})\n\n"
             f"<i>Out-of-sample: Win rate {t['win']:.0%} | PF {t['pf']:.2f} | "
@@ -222,9 +278,9 @@ def send_text(text, dry=False):
         log.warning("Telegram error: %s", r.text)
 
 
-def send_photo(buf, caption, pair, dry=False):
+def send_photo(buf, caption, name, dry=False):
     if dry or not (TOKEN and CHAT):
-        fn = f"chart_{pair}.png"
+        fn = f"chart_{name}.png"
         open(fn, "wb").write(buf.getvalue())
         print(strip(caption), f"\n[chart saved: {fn}]\n"); return
     r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
@@ -232,13 +288,13 @@ def send_photo(buf, caption, pair, dry=False):
                       files={"photo": ("chart.png", buf, "image/png")}, timeout=30)
     if not r.ok:
         log.warning("Telegram photo error: %s", r.text)
-        send_text(caption, dry)  # fall back to text only
+        send_text(caption, dry)
 
 
-def send_setup(pair, df, setup, dry=False):
+def send_setup(pair, tf, df, setup, dry=False):
     try:
-        buf = make_chart(pair, df, setup["cur"], setup["entry"], setup["sl"], setup["tp"])
-        send_photo(buf, setup["text"], pair, dry)
+        buf = make_chart(pair, TF[tf]["label"], tf, df, setup["cur"], setup["entry"], setup["sl"], setup["tp"])
+        send_photo(buf, setup["text"], f"{pair}_{tf}", dry)
     except Exception as e:
         log.exception("chart failed: %s", e)
         send_text(setup["text"], dry)
@@ -246,35 +302,51 @@ def send_setup(pair, df, setup, dry=False):
 
 # ---------- main scan ----------
 def scan(dry=False):
+    now = pd.Timestamp.now(tz="UTC")
     sent = json.load(open(STATE_FILE)) if os.path.exists(STATE_FILE) else {}
     lines, n_sent = [], 0
     for pair in PAIRS:
         try:
-            df = load(pair)
-            if df is None or len(df) < 1000:
-                lines.append(f"{pair}: no data"); continue
-            best = best_for_pair(df)
-            if not best:
-                lines.append(f"{pair}: no strategy passed"); continue
-            t = best["test"]
-            cur = int(best["pos"].iloc[-1])
-            status = {1: "long", -1: "short", 0: "flat"}[cur]
-            lines.append(f"{pair}: {best['name']} | WR {t['win']:.0%} | PF {t['pf']:.2f} | {status}")
-            setup = build_setup(pair, df, best)
-            key = f"{pair}|{df.index[-1]}"
-            if setup and sent.get(pair) != key:
-                send_setup(pair, df, setup, dry); sent[pair] = key; n_sent += 1
+            data = load(pair, now)
         except Exception as e:
-            log.exception("%s failed: %s", pair, e)
-            lines.append(f"{pair}: error")
+            log.exception("%s data failed: %s", pair, e)
+            lines.append(f"⚠️ {pair}: data error"); continue
+        for tf, cfg in TF.items():
+            tag = f"{pair} {cfg['label']}"
+            df = data.get(tf)
+            try:
+                if df is None or len(df) < cfg["min_bars"]:
+                    lines.append(f"⚠️ {tag}: not enough data"); continue
+                best, closest = best_for_pair(df, cfg["bpy"])
+                if not best:
+                    if closest:
+                        c = closest["test"]
+                        lines.append(f"❌ {tag}: closest = {closest['name']} | WR {c['win']:.0%} | "
+                                     f"PF {c['pf']:.2f} | {c['trades']} trades")
+                    else:
+                        lines.append(f"❌ {tag}: too few trades to test")
+                    continue
+                t = best["test"]
+                cur = int(best["pos"].iloc[-1])
+                status = {1: "long", -1: "short", 0: "flat"}[cur]
+                lines.append(f"✅ {tag}: {best['name']} | WR {t['win']:.0%} | PF {t['pf']:.2f} | {status}")
+                setup = build_setup(pair, tf, df, best, now)
+                key = f"{pair}|{tf}|{df.index[-1]}"
+                if setup and sent.get(f"{pair}|{tf}") != key:
+                    send_setup(pair, tf, df, setup, dry)
+                    sent[f"{pair}|{tf}"] = key; n_sent += 1
+            except Exception as e:
+                log.exception("%s failed: %s", tag, e)
+                lines.append(f"⚠️ {tag}: error")
     json.dump(sent, open(STATE_FILE, "w"))
 
     manual = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    daily = datetime.now(timezone.utc).hour == HEARTBEAT_HOUR_UTC
+    daily = now.hour == HEARTBEAT_HOUR_UTC
     if dry or manual or daily:
-        now = datetime.now(timezone.utc).strftime("%d %b %H:%M UTC")
-        send_text(f"<b>✅ Bot is running</b>\n{now}\n"
-                  f"{len(PAIRS)} pairs scanned | {n_sent} new setup(s) sent\n\n"
+        stamp = now.strftime("%d %b %H:%M UTC")
+        send_text(f"<b>✅ Bot is running</b>\n{stamp}\n"
+                  f"{len(PAIRS)} pairs x 2 timeframes | {n_sent} new setup(s) sent\n"
+                  f"✅ = passed the test | ❌ = closest miss (needs PF {MIN_PF}+)\n\n"
                   + "\n".join(lines), dry)
 
 
