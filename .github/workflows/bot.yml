@@ -11,7 +11,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install yfinance pandas numpy requests
+      - run: pip install yfinance pandas numpy requests matplotlib
       - run: python forex_bot.py --once
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
