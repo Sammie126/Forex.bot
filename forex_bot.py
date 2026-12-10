@@ -40,6 +40,8 @@ SCAN_EVERY_SEC = 3600
 STATE_FILE = "sent_state.json"
 
 TOKEN, CHAT = os.getenv("TG_TOKEN"), os.getenv("TG_CHAT_ID")
+# Trade alerts go to this channel AND to you. Status reports go only to you.
+CHANNEL = os.getenv("TG_CHANNEL_ID", "-1005692328236")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("bot")
 
@@ -269,35 +271,43 @@ def strip(t):
     return t
 
 
-def send_text(text, dry=False):
-    if dry or not (TOKEN and CHAT):
+def send_text(text, dry=False, chat=None):
+    chat = chat or CHAT
+    if dry or not (TOKEN and chat):
         print(strip(text), "\n"); return
     r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                      json={"chat_id": CHAT, "text": text, "parse_mode": "HTML"}, timeout=20)
+                      json={"chat_id": chat, "text": text, "parse_mode": "HTML"}, timeout=20)
     if not r.ok:
-        log.warning("Telegram error: %s", r.text)
+        log.warning("Telegram error (%s): %s", chat, r.text)
 
 
-def send_photo(buf, caption, name, dry=False):
-    if dry or not (TOKEN and CHAT):
+def send_photo(buf, caption, name, dry=False, chat=None):
+    chat = chat or CHAT
+    if dry or not (TOKEN and chat):
         fn = f"chart_{name}.png"
         open(fn, "wb").write(buf.getvalue())
         print(strip(caption), f"\n[chart saved: {fn}]\n"); return
     r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
-                      data={"chat_id": CHAT, "caption": caption, "parse_mode": "HTML"},
+                      data={"chat_id": chat, "caption": caption, "parse_mode": "HTML"},
                       files={"photo": ("chart.png", buf, "image/png")}, timeout=30)
     if not r.ok:
-        log.warning("Telegram photo error: %s", r.text)
-        send_text(caption, dry)
+        log.warning("Telegram photo error (%s): %s", chat, r.text)
+        send_text(caption, dry, chat)
 
 
 def send_setup(pair, tf, df, setup, dry=False):
+    targets = [t for t in dict.fromkeys([CHANNEL, CHAT]) if t] or [None]
     try:
-        buf = make_chart(pair, TF[tf]["label"], tf, df, setup["cur"], setup["entry"], setup["sl"], setup["tp"])
-        send_photo(buf, setup["text"], f"{pair}_{tf}", dry)
+        data = make_chart(pair, TF[tf]["label"], tf, df, setup["cur"],
+                          setup["entry"], setup["sl"], setup["tp"]).getvalue()
     except Exception as e:
         log.exception("chart failed: %s", e)
-        send_text(setup["text"], dry)
+        data = None
+    for t in targets:
+        if data:
+            send_photo(io.BytesIO(data), setup["text"], f"{pair}_{tf}", dry, t)
+        else:
+            send_text(setup["text"], dry, t)
 
 
 # ---------- main scan ----------
