@@ -34,8 +34,9 @@ TRAIN_FRAC = 0.7
 MIN_TRADES = 10
 MIN_PF = 1.1                # <-- pass mark (profit factor) on unseen data. Raise to be stricter.
 SL_ATR, TP_ATR = 2.0, 4.0   # stop / target in ATRs (RR 1:2)
-FRESH_MIN = 60              # only alert if the signal candle closed within this many minutes
-HEARTBEAT_HOUR_UTC = 8      # daily status message hour
+LOOKBACK = {"1d": 3, "4h": 6}   # catch-up window: ~3 days (daily) / ~24 hours (4H) of closed candles
+MAX_PROGRESS = 0.5          # skip a setup if price already moved >50% of the way to TP
+HEARTBEAT_HOUR_UTC = 8      # daily status goes out on the first run at/after this hour
 SCAN_EVERY_SEC = 3600
 STATE_FILE = "sent_state.json"
 
@@ -244,25 +245,44 @@ def make_chart(pair, label, tf, df, cur, entry, sl, tp, n=100):
 
 # ---------- setup + telegram ----------
 def build_setup(pair, tf, df, best, now):
+    """Find the entry that opened the current trade, if it opened within the lookback window."""
     cfg = TF[tf]
-    pos = best["pos"]
-    cur, prev = int(pos.iloc[-1]), int(pos.iloc[-2])
-    bar_close = df.index[-1] + cfg["delta"]
-    fresh = (now - bar_close) <= pd.Timedelta(minutes=FRESH_MIN)
-    if cur == 0 or cur == prev or not fresh:
+    pos = best["pos"].reindex(df.index).fillna(0)
+    cur = int(pos.iloc[-1])
+    if cur == 0:
         return None
-    price, a = df.close.iloc[-1], atr(df).iloc[-1]
+    sig = None
+    for i in range(1, LOOKBACK[tf] + 1):
+        if len(pos) <= i + 1:
+            break
+        if int(pos.iloc[-i - 1]) != cur:      # this bar (-i) is where the trade opened
+            sig = -i
+            break
+    if sig is None:
+        return None                            # trade opened earlier than the window
+    entry = df.close.iloc[sig]
+    a = atr(df).iloc[sig]
+    sl = entry - cur * SL_ATR * a
+    tp = entry + cur * TP_ATR * a
+    now_price = df.close.iloc[-1]
+    if cur * (now_price - sl) <= 0:
+        return None                            # already hit the stop
+    if (now_price - entry) / (tp - entry) > MAX_PROGRESS:
+        return None                            # price already ran too far, too late
+    age_h = (now - (df.index[sig] + cfg["delta"])).total_seconds() / 3600
+    age_txt = "just now" if age_h < 1.5 else f"{age_h:.0f}h ago"
     dp = 3 if "JPY" in pair else 5
-    sl = price - cur * SL_ATR * a
-    tp = price + cur * TP_ATR * a
     t = best["test"]
     text = (f"<b>{'🟢 BUY' if cur == 1 else '🔴 SELL'} {pair}</b> ({cfg['label']} swing)\n"
             f"Strategy: {best['name']} {best['params']}\n"
-            f"Entry: {price:.{dp}f}\nSL: {sl:.{dp}f}\nTP: {tp:.{dp}f}  (RR 1:{TP_ATR / SL_ATR:.1f})\n\n"
+            f"Signal candle closed: {age_txt}\n"
+            f"Entry: {entry:.{dp}f}  (now {now_price:.{dp}f})\n"
+            f"SL: {sl:.{dp}f}\nTP: {tp:.{dp}f}  (RR 1:{TP_ATR / SL_ATR:.1f})\n\n"
             f"<i>Out-of-sample: Win rate {t['win']:.0%} | PF {t['pf']:.2f} | "
             f"Sharpe {t['sharpe']:.2f} | Return {t['ret']:.1%} | "
             f"MaxDD {t['dd']:.1%} | {t['trades']} trades</i>")
-    return {"text": text, "cur": cur, "entry": price, "sl": sl, "tp": tp}
+    return {"text": text, "cur": cur, "entry": entry, "sl": sl, "tp": tp,
+            "key": f"{pair}|{tf}|{df.index[sig].isoformat()}"}
 
 
 def strip(t):
@@ -310,10 +330,27 @@ def send_setup(pair, tf, df, setup, dry=False):
             send_text(setup["text"], dry, t)
 
 
+# ---------- memory (so nothing is sent twice) ----------
+def load_state():
+    try:
+        st = json.load(open(STATE_FILE))
+        if isinstance(st, dict) and "sent" in st:
+            return st
+    except Exception:
+        pass
+    return {"sent": {}, "heartbeat": ""}
+
+
+def save_state(st, now):
+    cutoff = (now - pd.Timedelta(days=30)).isoformat()
+    st["sent"] = {k: v for k, v in st["sent"].items() if v >= cutoff}
+    json.dump(st, open(STATE_FILE, "w"), indent=1)
+
+
 # ---------- main scan ----------
 def scan(dry=False):
     now = pd.Timestamp.now(tz="UTC")
-    sent = json.load(open(STATE_FILE)) if os.path.exists(STATE_FILE) else {}
+    state_ = load_state()
     lines, n_sent = [], 0
     for pair in PAIRS:
         try:
@@ -341,23 +378,26 @@ def scan(dry=False):
                 status = {1: "long", -1: "short", 0: "flat"}[cur]
                 lines.append(f"✅ {tag}: {best['name']} | WR {t['win']:.0%} | PF {t['pf']:.2f} | {status}")
                 setup = build_setup(pair, tf, df, best, now)
-                key = f"{pair}|{tf}|{df.index[-1]}"
-                if setup and sent.get(f"{pair}|{tf}") != key:
+                if setup and setup["key"] not in state_["sent"]:
                     send_setup(pair, tf, df, setup, dry)
-                    sent[f"{pair}|{tf}"] = key; n_sent += 1
+                    state_["sent"][setup["key"]] = now.isoformat()
+                    n_sent += 1
             except Exception as e:
                 log.exception("%s failed: %s", tag, e)
                 lines.append(f"⚠️ {tag}: error")
-    json.dump(sent, open(STATE_FILE, "w"))
 
     manual = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    daily = now.hour == HEARTBEAT_HOUR_UTC
-    if dry or manual or daily:
+    today = now.strftime("%Y-%m-%d")
+    due = now.hour >= HEARTBEAT_HOUR_UTC and state_.get("heartbeat") != today
+    if dry or manual or due:
         stamp = now.strftime("%d %b %H:%M UTC")
         send_text(f"<b>✅ Bot is running</b>\n{stamp}\n"
                   f"{len(PAIRS)} pairs x 2 timeframes | {n_sent} new setup(s) sent\n"
                   f"✅ = passed the test | ❌ = closest miss (needs PF {MIN_PF}+)\n\n"
-                  + "\n".join(lines), dry)
+                  + "\n".join(lines), dry, CHAT)
+        if now.hour >= HEARTBEAT_HOUR_UTC:
+            state_["heartbeat"] = today
+    save_state(state_, now)
 
 
 if __name__ == "__main__":
