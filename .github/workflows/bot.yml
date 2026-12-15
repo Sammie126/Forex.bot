@@ -1,8 +1,13 @@
 name: Forex Bot
 on:
   schedule:
-    - cron: "5 * * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: forex-bot
+  cancel-in-progress: false
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -16,3 +21,9 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      - name: Save bot memory
+        run: |
+          git config user.name "forex-bot"
+          git config user.email "forex-bot@users.noreply.github.com"
+          git add sent_state.json
+          git diff --staged --quiet || (git commit -m "update bot memory" && git pull --rebase -q && git push)
