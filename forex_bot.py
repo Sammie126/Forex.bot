@@ -628,7 +628,10 @@ def scan(dry=False):
             lines.append(f"<b>{sym}</b>: ⚠️ analysis error ({type(e).__name__})")
         time.sleep(0.3)           # be gentle with Yahoo
 
-    manual = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    # a report on every manual tap of "Run workflow", but NOT on the automatic 15-minute
+    # starts from cron-job.org (those pass source=cron)
+    manual = (os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+              and os.getenv("TRIGGER_SOURCE", "manual") != "cron")
     today = now.strftime("%Y-%m-%d")
     due = now.hour >= HEARTBEAT_HOUR_UTC and st.get("heartbeat") != today
     if dry or manual or due:
