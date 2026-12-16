@@ -1,19 +1,24 @@
 """
-Forex swing bot (v3)
---------------------
-For each pair on DAILY and 4-HOUR candles: walk-forward backtest 8 strategies
-(optimize on the older 70% of data, validate on the newest 30%), pick the best
-out-of-sample strategy, and send a setup + chart to Telegram when it fires on a
-freshly closed candle. Also sends a status report daily and on manual runs.
+SMC-only bot: Gold + 9 forex pairs
+----------------------------------
+Smart Money Concepts ONLY: market structure (BOS / CHoCH), liquidity (BSL / SSL),
+liquidity sweeps, order blocks, fair value gaps, premium / discount, and
+multi-timeframe analysis. No RSI, MACD, moving averages or Bollinger Bands.
+
+  H4  : overall direction (structure bias)
+  H1  : structure, liquidity, premium/discount range
+  M15 : liquidity sweep + structure confirmation + order block / FVG
+  M5  : entry trigger once price has returned to the zone
+
+A signal is sent ONLY when every condition lines up. Otherwise: NO TRADE.
 
 pip install yfinance pandas numpy requests matplotlib
-Env vars: TG_TOKEN, TG_CHAT_ID
+Env vars: TG_TOKEN, TG_CHAT_ID  (optional: TG_CHANNEL_ID, ACCOUNT_BALANCE)
 Run: python forex_bot.py [--once] [--dry]
 
-Not financial advice. Backtests don't guarantee future results.
+These rules are NOT backtested. Paper trade first. Not financial advice.
 """
-import os, sys, io, time, json, itertools, logging
-from datetime import datetime, timezone
+import os, sys, io, time, json, logging
 import numpy as np
 import pandas as pd
 import requests
@@ -22,192 +27,461 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD", "EURJPY", "GBPJPY"]
-
-# timeframe settings
-TF = {
-    "1d": {"label": "Daily", "delta": pd.Timedelta("1D"), "bpy": 252,     "min_bars": 800},
-    "4h": {"label": "4H",    "delta": pd.Timedelta("4h"), "bpy": 252 * 6, "min_bars": 1500},
+# name -> Yahoo tickers (tried in order), price decimals, pip size (None = quoted in dollars)
+SYMBOLS = {
+    "XAUUSD": {"tickers": ["XAUUSD=X", "GC=F"], "dp": 2, "pip": None},
+    "EURUSD": {"tickers": ["EURUSD=X"], "dp": 5, "pip": 0.0001},
+    "GBPUSD": {"tickers": ["GBPUSD=X"], "dp": 5, "pip": 0.0001},
+    "USDJPY": {"tickers": ["USDJPY=X"], "dp": 3, "pip": 0.01},
+    "AUDUSD": {"tickers": ["AUDUSD=X"], "dp": 5, "pip": 0.0001},
+    "USDCAD": {"tickers": ["USDCAD=X"], "dp": 5, "pip": 0.0001},
+    "USDCHF": {"tickers": ["USDCHF=X"], "dp": 5, "pip": 0.0001},
+    "NZDUSD": {"tickers": ["NZDUSD=X"], "dp": 5, "pip": 0.0001},
+    "EURJPY": {"tickers": ["EURJPY=X"], "dp": 3, "pip": 0.01},
+    "GBPJPY": {"tickers": ["GBPJPY=X"], "dp": 3, "pip": 0.01},
 }
-COST = 0.00008              # per position change, fraction of price (~spread+slippage)
-TRAIN_FRAC = 0.7
-MIN_TRADES = 10
-MIN_PF = 1.1                # <-- pass mark (profit factor) on unseen data. Raise to be stricter.
-SL_ATR, TP_ATR = 2.0, 4.0   # stop / target in ATRs (RR 1:2)
-LOOKBACK = {"1d": 3, "4h": 6}   # catch-up window: ~3 days (daily) / ~24 hours (4H) of closed candles
-MAX_PROGRESS = 0.5          # skip a setup if price already moved >50% of the way to TP
-HEARTBEAT_HOUR_UTC = 8      # daily status goes out on the first run at/after this hour
-SCAN_EVERY_SEC = 3600
+POINT_VALUE = 100            # gold only: USD per $1 move for 1.00 lot (100 oz); brokers vary
+RISK_PCT = 1.0               # max risk per trade, percent of account
+ACCOUNT = float(os.getenv("ACCOUNT_BALANCE", "0") or 0)
+
+PIV_N = {"4h": 2, "1h": 3, "15m": 3, "5m": 2}       # swing pivot strength (bars each side)
+TAIL = {"4h": 400, "1h": 700, "15m": 1500, "5m": 1500}
+DELTA = {"4h": pd.Timedelta("4h"), "1h": pd.Timedelta("1h"),
+         "15m": pd.Timedelta("15min"), "5m": pd.Timedelta("5min")}
+# ---- sensitivity: how strict the filters around the core SMC chain are ----
+# The core chain is ALWAYS required: liquidity sweep -> structure break -> order block / FVG
+# -> return to the zone -> M5 confirmation. Stops, 1:2 minimum R:R and the 1% risk rule never change.
+MODE = os.getenv("SMC_MODE", "relaxed")          # "strict" | "balanced" | "relaxed"
+PRESETS = {
+    #            extra confluences | sweep look-back (M15 bars) | bars allowed for break | trigger max age (h)
+    #            | premium/discount tolerance | max drift from zone, in R
+    "strict":   dict(MIN_EXTRAS=2, SWEEP_LOOKBACK=64,  CONFIRM_BARS=32, MAX_TRIGGER_AGE_H=3.0, PD_LIMIT=0.50, CHASE_R=0.50),
+    "balanced": dict(MIN_EXTRAS=1, SWEEP_LOOKBACK=96,  CONFIRM_BARS=48, MAX_TRIGGER_AGE_H=4.0, PD_LIMIT=0.55, CHASE_R=0.60),
+    "relaxed":  dict(MIN_EXTRAS=0, SWEEP_LOOKBACK=128, CONFIRM_BARS=64, MAX_TRIGGER_AGE_H=6.0, PD_LIMIT=0.60, CHASE_R=0.75),
+}
+globals().update(PRESETS.get(MODE, PRESETS["relaxed"]))
+CHANNEL_MIN_EXTRAS = 2       # the public channel only gets Medium/High setups; you get every one
+HEARTBEAT_HOUR_UTC = 8       # daily status goes out on the first run at/after this hour
+SCAN_EVERY_SEC = 300
 STATE_FILE = "sent_state.json"
 
 TOKEN, CHAT = os.getenv("TG_TOKEN"), os.getenv("TG_CHAT_ID")
-# Trade alerts go to this channel AND to you. Status reports go only to you.
-CHANNEL = os.getenv("TG_CHANNEL_ID", "-1005692328236")
+CHANNEL = os.getenv("TG_CHANNEL_ID", "-1005692328236")   # signals go here AND to you
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("bot")
 
 
-# ---------- data ----------
+# ======================= data =======================
 def _clean(df):
     if df is None or df.empty:
         return None
     if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    df.columns = [c.lower() for c in df.columns]
+        want = {"open", "high", "low", "close"}
+        for lvl in range(df.columns.nlevels):
+            if want.issubset({str(v).lower() for v in df.columns.get_level_values(lvl)}):
+                df.columns = df.columns.get_level_values(lvl)
+                break
+    df.columns = [str(c).lower() for c in df.columns]
+    if not {"open", "high", "low", "close"}.issubset(df.columns):
+        return None
     return df[["open", "high", "low", "close"]].dropna()
 
 
+def fetch(ticker, interval, period):
+    try:
+        df = _clean(yf.download(ticker, period=period, interval=interval,
+                                progress=False, auto_adjust=True))
+    except Exception as e:
+        log.warning("download failed %s %s: %s", ticker, interval, e)
+        return None
+    if df is None:
+        return None
+    idx = pd.DatetimeIndex(df.index)
+    df.index = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+    return df
+
+
 def closed_only(df, delta, now):
-    """Keep only fully closed candles."""
     return df[df.index + delta <= now]
 
 
-def load(pair, now):
-    out = {}
-    sym = f"{pair}=X"
-    # daily
-    d = _clean(yf.download(sym, period="max", interval="1d", progress=False, auto_adjust=True))
-    if d is not None:
-        d.index = pd.DatetimeIndex(d.index).tz_localize(None).normalize().tz_localize("UTC")
-        out["1d"] = closed_only(d, TF["1d"]["delta"], now).tail(3000)
-    # 4h (built from 1h)
-    h = _clean(yf.download(sym, period="730d", interval="1h", progress=False, auto_adjust=True))
-    if h is not None:
-        idx = pd.DatetimeIndex(h.index)
-        h.index = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
-        h4 = h.resample("4h").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
-        out["4h"] = closed_only(h4, TF["4h"]["delta"], now)
-    return out
+def build_timeframes(d5, d15, d1h, now):
+    """From raw M5 / M15 / H1 frames make the four closed-candle timeframes."""
+    d1h = closed_only(d1h, DELTA["1h"], now)
+    h4 = d1h.resample("4h").agg({"open": "first", "high": "max", "low": "min",
+                                 "close": "last"}).dropna()
+    out = {
+        "5m": closed_only(d5, DELTA["5m"], now),
+        "15m": closed_only(d15, DELTA["15m"], now),
+        "1h": d1h,
+        "4h": closed_only(h4, DELTA["4h"], now),
+    }
+    return {k: v.tail(TAIL[k]) for k, v in out.items()}
 
 
-# ---------- indicators ----------
-def ema(s, n): return s.ewm(span=n, adjust=False).mean()
+def load_all(sym, now):
+    for tk in SYMBOLS[sym]["tickers"]:
+        d15 = fetch(tk, "15m", "30d")
+        if d15 is None or len(d15) < 300:
+            continue
+        d5, d1h = fetch(tk, "5m", "10d"), fetch(tk, "1h", "730d")
+        if d5 is None or d1h is None:
+            continue
+        tfs = build_timeframes(d5, d15, d1h, now)
+        if (len(tfs["4h"]) >= 60 and len(tfs["1h"]) >= 200
+                and len(tfs["15m"]) >= 300 and len(tfs["5m"]) >= 300):
+            tfs["src"] = tk
+            return tfs
+    return None
 
-def rsi(s, n):
-    d = s.diff()
-    up = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
-    dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
-    return 100 - 100 / (1 + up / dn.replace(0, np.nan))
 
+# ======================= SMC building blocks =======================
 def atr(df, n=14):
     pc = df.close.shift()
     tr = pd.concat([df.high - df.low, (df.high - pc).abs(), (df.low - pc).abs()], axis=1).max(axis=1)
     return tr.ewm(alpha=1 / n, adjust=False).mean()
 
-def state(long_e, short_e, flat):
-    p = pd.Series(np.nan, index=long_e.index)
-    p[flat] = 0
-    p[long_e] = 1
-    p[short_e] = -1
-    return p.ffill().fillna(0)
+
+def mirror(df):
+    """Flip prices so a SELL analysis can reuse the BUY logic."""
+    return pd.DataFrame({"open": -df.open, "high": -df.low, "low": -df.high, "close": -df.close},
+                        index=df.index)
 
 
-# ---------- strategies: each returns position series (+1 / 0 / -1) ----------
-def ema_cross(df, fast, slow):
-    return np.sign(ema(df.close, fast) - ema(df.close, slow))
-
-def macd(df, fast, slow, sig):
-    m = ema(df.close, fast) - ema(df.close, slow)
-    return np.sign(m - ema(m, sig))
-
-def rsi_reversion(df, n, lo):
-    r = rsi(df.close, n)
-    flat = ((r >= 50) & (r.shift() < 50)) | ((r <= 50) & (r.shift() > 50))
-    return state(r < lo, r > 100 - lo, flat)
-
-def bollinger_reversion(df, n, k):
-    z = (df.close - df.close.rolling(n).mean()) / df.close.rolling(n).std()
-    flat = ((z >= 0) & (z.shift() < 0)) | ((z <= 0) & (z.shift() > 0))
-    return state(z < -k, z > k, flat)
-
-def donchian(df, n):
-    hi, lo = df.high.rolling(n).max().shift(), df.low.rolling(n).min().shift()
-    return state(df.close > hi, df.close < lo, pd.Series(False, index=df.index))
-
-def trend_pullback(df, tn, n, thr):
-    """Buy dips in an uptrend, sell rallies in a downtrend."""
-    e, r = ema(df.close, tn), rsi(df.close, n)
-    up, dn = df.close > e, df.close < e
-    flat = (up != up.shift()) | ((r >= 60) & (r.shift() < 60)) | ((r <= 40) & (r.shift() > 40))
-    return state(up & (r < thr), dn & (r > 100 - thr), flat)
-
-def trend_breakout(df, tn, bn):
-    """Only take breakouts that go with the bigger trend."""
-    e = ema(df.close, tn)
-    hi, lo = df.high.rolling(bn).max().shift(), df.low.rolling(bn).min().shift()
-    up = df.close > e
-    return state((df.close > hi) & up, (df.close < lo) & ~up, up != up.shift())
-
-def ma_bounce(df, n):
-    """Price pulls back to the moving average in a trend and bounces."""
-    f, s = ema(df.close, n), ema(df.close, n * 3)
-    up = f > s
-    long_e = up & (df.low <= f) & (df.close > f)
-    short_e = ~up & (df.high >= f) & (df.close < f)
-    return state(long_e, short_e, up != up.shift())
-
-STRATEGIES = {
-    "EMA Cross":        (ema_cross, [(f, s) for f in (8, 12, 20) for s in (26, 50, 100)]),
-    "MACD":             (macd, [(12, 26, 9), (8, 21, 5), (19, 39, 9)]),
-    "RSI Reversion":    (rsi_reversion, list(itertools.product((7, 14, 21), (20, 25, 30)))),
-    "Bollinger Rev.":   (bollinger_reversion, list(itertools.product((20, 30, 50), (2.0, 2.5, 3.0)))),
-    "Donchian Break":   (donchian, [(n,) for n in (20, 40, 60, 100)]),
-    "Trend Pullback":   (trend_pullback, list(itertools.product((50, 100, 200), (14,), (30, 35, 40)))),
-    "Trend Breakout":   (trend_breakout, list(itertools.product((50, 100, 200), (10, 20, 40)))),
-    "MA Bounce":        (ma_bounce, [(n,) for n in (10, 20, 30)]),
-}
+def pivots(df, n):
+    """Swing highs / lows: (bar index, price). A pivot is known only n bars later."""
+    h, l = df.high.values, df.low.values
+    hi, lo = [], []
+    for i in range(n, len(df) - n):
+        if h[i - n:i + n + 1].argmax() == n:
+            hi.append((i, h[i]))
+        if l[i - n:i + n + 1].argmin() == n:
+            lo.append((i, l[i]))
+    return hi, lo
 
 
-# ---------- backtest ----------
-def backtest(df, pos, bpy):
-    pos = pos.reindex(df.index).fillna(0)
-    held = pos.shift().fillna(0)
-    ret = held * df.close.pct_change().fillna(0)
-    ret -= pos.diff().abs().fillna(0) * COST
-    gains, losses = ret[ret > 0].sum(), -ret[ret < 0].sum()
-    eq = (1 + ret).cumprod()
-    entries = ((pos != 0) & (pos != pos.shift())).sum()
-    tid = (held != held.shift()).cumsum()
-    m = held != 0
-    pnl = ret[m].groupby(tid[m]).sum()
-    win = float((pnl > 0).mean()) if len(pnl) else 0.0
-    return {
-        "sharpe": ret.mean() / ret.std() * np.sqrt(bpy) if ret.std() > 0 else 0,
-        "pf": gains / losses if losses > 0 else (np.inf if gains > 0 else 0),
-        "ret": eq.iloc[-1] - 1,
-        "dd": (eq / eq.cummax() - 1).min(),
-        "trades": int(entries),
-        "win": win,
+def structure(df, n):
+    """Market structure. A close beyond the latest swing = BOS (with trend) or CHoCH (against it)."""
+    C = df.close.values
+    hi, lo = pivots(df, n)
+    hi_at = {i + n: (i, p) for i, p in hi}
+    lo_at = {i + n: (i, p) for i, p in lo}
+    last_sh = last_sl = None
+    trend, events = 0, []
+    for k in range(len(df)):
+        if k in hi_at: last_sh = hi_at[k]
+        if k in lo_at: last_sl = lo_at[k]
+        if last_sh is not None and C[k] > last_sh[1]:
+            events.append({"i": k, "dir": 1, "type": "BOS" if trend == 1 else "CHoCH",
+                           "level": last_sh[1]})
+            trend, last_sh = 1, None
+        elif last_sl is not None and C[k] < last_sl[1]:
+            events.append({"i": k, "dir": -1, "type": "BOS" if trend == -1 else "CHoCH",
+                           "level": last_sl[1]})
+            trend, last_sl = -1, None
+    return {"events": events, "hi": hi, "lo": lo, "trend": trend}
+
+
+def unswept_highs(df, pivs):
+    """Swing highs (buy-side liquidity) that price has not traded through yet."""
+    H = df.high.values
+    return [(j, p) for j, p in pivs if len(H) > j + 1 and H[j + 1:].max() < p]
+
+
+def pd_range(h1, s1):
+    """H1 dealing range used for premium / discount."""
+    if s1["hi"] and s1["lo"]:
+        hi_p, lo_p = s1["hi"][-1][1], s1["lo"][-1][1]
+        if hi_p > lo_p:
+            return lo_p, hi_p
+    w = h1.tail(100)
+    return w.low.min(), w.high.max()
+
+
+def find_sweeps(d, s15, s1):
+    """Recent M15 bars that took sell-side liquidity (swing lows) and closed back above it."""
+    m15, h1 = d["15m"], d["1h"]
+    L, C, idx, N = m15.low.values, m15.close.values, m15.index, len(m15)
+    n15, n1 = PIV_N["15m"], PIV_N["1h"]
+    cands = []
+    for j, p in s15["lo"]:
+        cands.append((p, idx[j] + DELTA["15m"], idx[j] + (n15 + 1) * DELTA["15m"], "M15"))
+    for j, p in s1["lo"]:
+        t = h1.index[j]
+        cands.append((p, t + DELTA["1h"], t + (n1 + 1) * DELTA["1h"], "H1"))
+    out = []
+    for k in range(N - 1, max(N - 1 - SWEEP_LOOKBACK, 0), -1):
+        best = None
+        for p, t_end, t_conf, src in cands:
+            if idx[k] < t_conf:
+                continue
+            if not (L[k] < p and (C[k] > p or (k + 1 < N and C[k + 1] > p))):
+                continue
+            a = idx.searchsorted(t_end)
+            if a < k and L[a:k].min() <= p:
+                continue                      # that liquidity was already taken earlier
+            key = (src == "H1", p)
+            if best is None or key > best[0]:
+                best = (key, p, src)
+        if best:
+            ext = L[k] if k + 1 >= N else min(L[k], L[k + 1])
+            out.append({"k": k, "level": best[1], "src": best[2], "ext": ext})
+            if len(out) >= 6:
+                break
+    return out
+
+
+def find_ob(m15, Li, b, atr15):
+    """Bullish order block: last down candle before the move that broke structure."""
+    O, C, H, L = m15.open.values, m15.close.values, m15.high.values, m15.low.values
+    order = list(range(Li, max(Li - 6, -1), -1)) + list(range(Li + 1, b))
+    for t in order:
+        if C[t] < O[t]:
+            lo, hi = L[t], H[t]
+            if hi - lo > 2 * atr15:           # keep the zone tight: use the candle body
+                lo, hi = min(O[t], C[t]), max(O[t], C[t])
+            return lo, hi
+    return None
+
+
+def find_fvg(m15, Li, b, atr15):
+    """Largest still-valid bullish fair value gap created in the displacement leg."""
+    H, L, C, N = m15.high.values, m15.low.values, m15.close.values, len(m15)
+    best = None
+    for i in range(Li + 2, min(b + 3, N)):
+        lo, hi = H[i - 2], L[i]
+        if hi - lo >= 0.1 * atr15:
+            if i + 1 < N and C[i + 1:].min() < lo:
+                continue                      # gap fully violated
+            if best is None or hi - lo > best[1] - best[0]:
+                best = (lo, hi)
+    return best
+
+
+# ======================= the SMC trade model =======================
+def fail(stage, reason):
+    return {"setup": None, "stage": stage, "reason": reason}
+
+
+def analyze_bull(d, now, bias, dp=2):
+    """BUY logic. For a SELL the caller passes mirrored prices (bias = -1)."""
+    m15, m5, h1 = d["15m"], d["5m"], d["1h"]
+    px = lambda x: x * bias                    # back to real prices for messages
+    liq_taken = "sell-side" if bias == 1 else "buy-side"
+    word = "bullish" if bias == 1 else "bearish"
+    pdword = "discount" if bias == 1 else "premium"
+
+    s15, s5, s1 = structure(m15, PIV_N["15m"]), structure(m5, PIV_N["5m"]), structure(h1, PIV_N["1h"])
+    s4 = structure(d["4h"], PIV_N["4h"])
+    sweeps = find_sweeps(d, s15, s1)
+    if not sweeps:
+        return fail(1, f"no {liq_taken} liquidity sweep in the last ~16 hours")
+
+    O, H, L, C = m15.open.values, m15.high.values, m15.low.values, m15.close.values
+    atr15, atr1h = atr(m15).iloc[-1], atr(h1).iloc[-1]
+    best = None
+
+    for sw in sweeps:
+        k = sw["k"]
+        ev = next((e for e in s15["events"] if e["dir"] == 1 and k <= e["i"] <= k + CONFIRM_BARS), None)
+        if ev is None:
+            r = fail(2, f"{liq_taken} liquidity swept at {px(sw['level']):.{dp}f} ({sw['src']}), "
+                        f"but no M15 {word} CHoCH/BOS yet")
+        else:
+            r = chain(d, s15, s5, s1, s4, sw, ev, now, bias, atr15, atr1h, O, H, L, C, px, word, pdword, dp)
+        if r["setup"]:
+            return r
+        if best is None or r["stage"] > best["stage"]:
+            best = r
+    return best
+
+
+def chain(d, s15, s5, s1, s4, sw, ev, now, bias, atr15, atr1h, O, H, L, C, px, word, pdword, dp=2):
+    m15, m5, h1 = d["15m"], d["5m"], d["1h"]
+    k, b = sw["k"], ev["i"]
+    lo_i = max(k - 3, 0)
+    Li = lo_i + int(np.argmin(L[lo_i:b + 1]))
+    ob, fvg = find_ob(m15, Li, b, atr15), find_fvg(m15, Li, b, atr15)
+    if ob is None and fvg is None:
+        return fail(3, "structure broke, but no valid order block or fair value gap formed")
+
+    overlap = None
+    if ob and fvg:
+        lo_o, hi_o = max(ob[0], fvg[0]), min(ob[1], fvg[1])
+        if hi_o > lo_o:
+            overlap = (lo_o, hi_o)
+    if overlap:
+        (zlo, zhi), poi = overlap, f"{word.capitalize()} order block + FVG overlap"
+    elif ob:
+        (zlo, zhi), poi = ob, f"{word.capitalize()} order block"
+    else:
+        (zlo, zhi), poi = fvg, f"{word.capitalize()} fair value gap"
+
+    sl = min(L[Li], sw["ext"], zlo) - 0.25 * atr15
+    entry = (zlo + zhi) / 2
+    R = entry - sl
+    zone_txt = f"{px(zlo if bias == 1 else zhi):.{dp}f}-{px(zhi if bias == 1 else zlo):.{dp}f}"
+
+    rng_lo, rng_hi = pd_range(h1, s1)
+    pos = (entry - rng_lo) / (rng_hi - rng_lo) if rng_hi > rng_lo else 0.5
+    if pos > PD_LIMIT:
+        return fail(4, f"zone {zone_txt} sits in {'premium' if bias == 1 else 'discount'} "
+                       f"- not a favourable area to {'buy' if bias == 1 else 'sell'}")
+
+    t_b = m15.index[b] + DELTA["15m"]
+    i5 = m5.index.searchsorted(t_b)
+    if i5 >= len(m5):
+        return fail(5, "waiting for new M5 candles")
+    C5, L5 = m5.close.values, m5.low.values
+    if C5[i5:].min() <= sl:
+        return fail(3, "setup invalidated: price closed beyond the stop level")
+    touch = np.where(L5[i5:] <= zhi)[0]
+    if len(touch) == 0:
+        return fail(5, f"valid zone {zone_txt}, waiting for price to return to it")
+    t0 = i5 + int(touch[0])
+    viol = np.where(C5[t0:] < zlo)[0]
+    first_viol = t0 + int(viol[0]) if len(viol) else None
+    trig = next((e for e in s5["events"] if e["dir"] == 1 and e["i"] >= t0), None)
+    if first_viol is not None and (trig is None or trig["i"] >= first_viol):
+        return fail(6, f"price closed through zone {zone_txt} before an M5 confirmation: zone invalidated")
+    if trig is None:
+        return fail(6, f"price is in zone {zone_txt}, waiting for an M5 {word} CHoCH/BOS")
+    trig_time = m5.index[trig["i"]] + DELTA["5m"]
+    age_h = (now - trig_time).total_seconds() / 3600
+    if age_h > MAX_TRIGGER_AGE_H:
+        return fail(6, f"M5 trigger was {age_h:.1f}h ago - missed, not chasing")
+
+    # risk and targets
+    if R < 0.25 * atr15:
+        return fail(7, "stop would be too tight to be meaningful")
+    if R > 3 * atr1h:
+        return fail(7, "stop would be too wide for a clean 1% risk")
+    price_now = C5[-1]
+    if price_now - entry > CHASE_R * R:
+        return fail(7, "price has already moved away from the zone - not chasing")
+
+    levels = {}
+    for df_, s_, name in ((m15, s15, "M15"), (h1, s1, "H1"), (d["4h"], s4, "H4")):
+        for _, p in unswept_highs(df_, s_["hi"]):
+            if p > entry:
+                levels.setdefault(float(p), name)
+    ladder = sorted(levels.items())
+    r_of = lambda p: (p - entry) / R
+    lv2 = next(((p, n) for p, n in ladder if r_of(p) >= 2.0), None)
+    if lv2 is None:
+        return fail(7, "nearest liquidity targets give less than 1:2 risk-to-reward")
+    lv1 = next(((p, n) for p, n in ladder if r_of(p) >= 1.0), None)
+    tp2, tp2_src = lv2
+    if lv1 is None or lv1[0] >= tp2:
+        tp1, tp1_src = entry + R, "1R partial"
+    else:
+        tp1, tp1_src = lv1
+    lv3 = next(((p, n) for p, n in ladder if p > tp2 + 0.25 * R), None)
+    tp3, tp3_src = lv3 if lv3 else (tp2 + R, "extension")
+
+    extras = []
+    if s1["trend"] == 1: extras.append("H1 structure agrees")
+    if sw["src"] == "H1": extras.append("swept an H1 liquidity pool")
+    if overlap: extras.append("OB + FVG overlap")
+    if pos <= 0.35: extras.append(f"deep {pdword}")
+    if ev["type"] == "CHoCH": extras.append("M15 change of character")
+    if len(extras) < MIN_EXTRAS:
+        return fail(7, f"setup exists but confluence is too low ({len(extras)}/5)")
+    conf = "High" if len(extras) >= 4 else ("Medium" if len(extras) >= 2 else "Low")
+
+    setup = {
+        "dir": bias, "entry": entry, "sl": sl, "zone": (zlo, zhi), "poi": poi,
+        "tp": [(tp1, tp1_src), (tp2, tp2_src), (tp3, tp3_src)],
+        "rr": [r_of(tp1), r_of(tp2), r_of(tp3)], "R": R,
+        "sweep_level": sw["level"], "sweep_src": sw["src"],
+        "sweep_time": m15.index[sw["k"]], "sweep_k": sw["k"],
+        "m15_event": ev["type"], "m5_event": trig["type"], "trig_time": trig_time,
+        "pd_pos": pos if bias == 1 else 1 - pos, "extras": extras, "confidence": conf, "n_extras": len(extras),
+        "age_h": age_h,
+        "key": f"{'BUY' if bias == 1 else 'SELL'}|{m15.index[sw['k']].isoformat()}",
     }
+    return {"setup": setup, "stage": 8, "reason": "valid setup"}
 
 
-def best_for_pair(df, bpy):
-    split = df.index[int(len(df) * TRAIN_FRAC)]
-    best, closest = None, None
-    for name, (fn, grid) in STRATEGIES.items():
-        cand = None
-        for params in grid:
-            pos = fn(df, *params)
-            tr = backtest(df[df.index < split], pos, bpy)
-            if tr["trades"] >= MIN_TRADES and (cand is None or tr["sharpe"] > cand[0]["sharpe"]):
-                cand = (tr, params, pos)
-        if cand is None:
-            continue
-        _, params, pos = cand
-        te = backtest(df[df.index >= split], pos, bpy)
-        rec = {"name": name, "params": params, "test": te, "train": cand[0], "pos": pos}
-        if closest is None or te["sharpe"] > closest["test"]["sharpe"]:
-            closest = rec
-        if te["trades"] < MIN_TRADES or te["pf"] < MIN_PF or te["sharpe"] <= 0:
-            continue
-        if best is None or te["sharpe"] > best["test"]["sharpe"]:
-            best = rec
-    return best, closest
+def to_real(setup, bias):
+    """Convert a mirrored (SELL) setup back to real prices."""
+    if bias == 1:
+        return setup
+    s = dict(setup)
+    s["entry"], s["sl"] = -s["entry"], -s["sl"]
+    s["zone"] = (-s["zone"][1], -s["zone"][0])
+    s["tp"] = [(-p, n) for p, n in s["tp"]]
+    s["sweep_level"] = -s["sweep_level"]
+    return s
 
 
-# ---------- chart ----------
-def make_chart(pair, label, tf, df, cur, entry, sl, tp, n=100):
-    d = df.iloc[-n:]
+def analyze(d, now, dp=2):
+    """Full multi-timeframe read. Returns a status dict; 'setup' is set only for a valid trade."""
+    s4, s1 = structure(d["4h"], PIV_N["4h"]), structure(d["1h"], PIV_N["1h"])
+    bias = s4["trend"]
+    lo, hi = pd_range(d["1h"], s1)
+    price = d["5m"].close.iloc[-1]
+    pos = (price - lo) / (hi - lo) if hi > lo else None
+    info = {"bias": bias, "h1": s1["trend"], "pos": pos}
+    last_end = d["5m"].index[-1] + DELTA["5m"]
+    if (now - last_end) > pd.Timedelta(hours=3):
+        return {**info, "stage": 0, "setup": None, "reason": "market closed or price feed is stale"}
+    if bias == 0:
+        return {**info, "stage": 0, "setup": None, "reason": "H4 direction is unclear"}
+    dd = d if bias == 1 else {k: mirror(v) for k, v in d.items() if k != "src"}
+    res = analyze_bull(dd, now, bias, dp)
+    if res["setup"]:
+        res = {**res, "setup": to_real(res["setup"], bias)}
+    return {**info, **res}
+
+
+# ======================= alerts =======================
+def build_alert(s, src, sym):
+    cfg = SYMBOLS[sym]
+    dp = cfg["dp"]
+    f = lambda x: f"{x:,.{dp}f}"
+    buy = s["dir"] == 1
+    zlo, zhi = s["zone"]
+    liq = "Sell-side" if buy else "Buy-side"
+    word = "bullish" if buy else "bearish"
+    pdw = ("discount" if buy else "premium")
+    pp = s["pd_pos"]
+    if pp < 0:
+        ptxt = "below the H1 range (deep discount)"
+    elif pp > 1:
+        ptxt = "above the H1 range (deep premium)"
+    else:
+        ptxt = f"{pp:.0%} of H1 range ({pdw})"
+    risk_dist = abs(s["entry"] - s["sl"])
+    dist_txt = f"${risk_dist:.2f}" if cfg["pip"] is None else f"{risk_dist / cfg['pip']:.1f} pips"
+    lines = [
+        f"<b>{'🟢 BUY' if buy else '🔴 SELL'} {sym}</b>  |  SMC setup  |  Confidence: <b>{s['confidence']}</b>",
+        f"H4 bias: {word.capitalize()}",
+        f"Liquidity: {liq} swept at {f(s['sweep_level'])} ({s['sweep_src']})",
+        f"POI: {s['poi']}",
+        f"Entry zone: {f(zlo)} - {f(zhi)}  (mid {f(s['entry'])})",
+        f"SL: {f(s['sl'])}  (risk distance {dist_txt})",
+        f"TP1: {f(s['tp'][0][0])}  (1:{s['rr'][0]:.1f}, {s['tp'][0][1]})",
+        f"TP2: {f(s['tp'][1][0])}  (1:{s['rr'][1]:.1f}, {s['tp'][1][1]})",
+        f"TP3: {f(s['tp'][2][0])}  (1:{s['rr'][2]:.1f}, {s['tp'][2][1]})",
+        "",
+        f"<i>Why: {liq.lower()} liquidity was taken, M15 printed a {word} {s['m15_event']}, "
+        f"price returned to the zone ({ptxt}) and M5 confirmed with a {word} {s['m5_event']}. "
+        f"Extras: {', '.join(s['extras'])}.</i>",
+        "Risk max 1% per trade. Never widen the stop.",
+    ]
+    if s.get("n_extras", 0) < 2:
+        lines.insert(1, "⚠️ Low confidence: core SMC chain is complete but few extra confluences. Consider a smaller size or skipping.")
+    if sym == "XAUUSD" and ACCOUNT > 0:
+        lots = (ACCOUNT * RISK_PCT / 100) / (s["R"] * POINT_VALUE)
+        lines.append(f"Size for 1% of {ACCOUNT:,.0f}: about {lots:.2f} lots (check your broker's contract size).")
+    if sym == "XAUUSD" and src != "XAUUSD=X":
+        lines.append(f"<i>Prices from {src} futures: may differ from your broker's spot gold by a few dollars.</i>")
+    return "\n".join(lines)
+
+
+def make_chart(m15, s, sym, n=110):
+    d = m15.iloc[-n:]
     x = np.arange(len(d))
     fig, ax = plt.subplots(figsize=(8, 4.8), dpi=130)
     bg = "#0e1117"
@@ -215,74 +489,38 @@ def make_chart(pair, label, tf, df, cur, entry, sl, tp, n=100):
     up = (d.close >= d.open).values
     cols = ["#26a69a" if u else "#ef5350" for u in up]
     ax.vlines(x, d.low.values, d.high.values, colors=cols, linewidth=1)
-    body = (d.close - d.open).abs().clip(lower=1e-9).values
-    ax.bar(x, body, bottom=np.minimum(d.open.values, d.close.values), color=cols, width=0.7)
-
-    dp = 3 if "JPY" in pair else 5
-    for val, name, c in ((tp, "TP", "#26a69a"), (entry, "Entry", "#4fc3f7"), (sl, "SL", "#ef5350")):
+    ax.bar(x, (d.close - d.open).abs().clip(lower=1e-9).values,
+           bottom=np.minimum(d.open.values, d.close.values), color=cols, width=0.7)
+    zlo, zhi = s["zone"]
+    ax.axhspan(zlo, zhi, color="#4fc3f7", alpha=0.22)
+    dp = SYMBOLS[sym]["dp"]
+    marks = [(s["tp"][2][0], "TP3", "#26a69a"), (s["tp"][1][0], "TP2", "#26a69a"),
+             (s["tp"][0][0], "TP1", "#26a69a"), (s["entry"], "Entry", "#4fc3f7"),
+             (s["sl"], "SL", "#ef5350")]
+    for val, name, c in marks:
         ax.hlines(val, -1, len(d) + 0.5, colors=c, linestyles="--", linewidth=1, alpha=0.9)
         ax.text(len(d) + 1.5, val, f"{name} {val:.{dp}f}", color=c, va="center", fontsize=8)
-
-    lo = min(d.low.min(), sl, tp); hi = max(d.high.max(), sl, tp)
+    ks = m15.index.get_loc(s["sweep_time"]) - (len(m15) - len(d))
+    if 0 <= ks < len(d):
+        ax.scatter([ks], [s["sweep_level"]], color="#ffd54f", zorder=5, s=28)
+        ax.text(ks, s["sweep_level"], " sweep", color="#ffd54f", fontsize=7, va="top" if s["dir"] == 1 else "bottom")
+    lo = min(d.low.min(), s["sl"]); hi = max(d.high.max(), s["tp"][2][0])
     pad = (hi - lo) * 0.05
     ax.set_ylim(lo - pad, hi + pad)
-    ax.set_xlim(-1, len(d) + 14)
-    fmt = "%d %b %y" if tf == "1d" else "%d %b %H:%M"
+    ax.set_xlim(-1, len(d) + 16)
     ticks = list(range(0, len(d), 20))
     ax.set_xticks(ticks)
-    ax.set_xticklabels([d.index[i].strftime(fmt) for i in ticks], color="#cccccc", fontsize=7)
+    ax.set_xticklabels([d.index[i].strftime("%d %b %H:%M") for i in ticks], color="#cccccc", fontsize=7)
     ax.tick_params(colors="#cccccc", labelsize=7)
-    for s in ax.spines.values():
-        s.set_color("#333333")
-    ax.set_title(f"{pair} {label} - {'BUY' if cur == 1 else 'SELL'} setup", color="white", fontsize=11)
+    for sp in ax.spines.values():
+        sp.set_color("#333333")
+    ax.set_title(f"{sym} M15 - {'BUY' if s['dir'] == 1 else 'SELL'} (SMC)", color="white", fontsize=11)
     fig.tight_layout()
     buf = io.BytesIO()
     fig.savefig(buf, format="png", facecolor=bg)
     plt.close(fig)
     buf.seek(0)
     return buf
-
-
-# ---------- setup + telegram ----------
-def build_setup(pair, tf, df, best, now):
-    """Find the entry that opened the current trade, if it opened within the lookback window."""
-    cfg = TF[tf]
-    pos = best["pos"].reindex(df.index).fillna(0)
-    cur = int(pos.iloc[-1])
-    if cur == 0:
-        return None
-    sig = None
-    for i in range(1, LOOKBACK[tf] + 1):
-        if len(pos) <= i + 1:
-            break
-        if int(pos.iloc[-i - 1]) != cur:      # this bar (-i) is where the trade opened
-            sig = -i
-            break
-    if sig is None:
-        return None                            # trade opened earlier than the window
-    entry = df.close.iloc[sig]
-    a = atr(df).iloc[sig]
-    sl = entry - cur * SL_ATR * a
-    tp = entry + cur * TP_ATR * a
-    now_price = df.close.iloc[-1]
-    if cur * (now_price - sl) <= 0:
-        return None                            # already hit the stop
-    if (now_price - entry) / (tp - entry) > MAX_PROGRESS:
-        return None                            # price already ran too far, too late
-    age_h = (now - (df.index[sig] + cfg["delta"])).total_seconds() / 3600
-    age_txt = "just now" if age_h < 1.5 else f"{age_h:.0f}h ago"
-    dp = 3 if "JPY" in pair else 5
-    t = best["test"]
-    text = (f"<b>{'🟢 BUY' if cur == 1 else '🔴 SELL'} {pair}</b> ({cfg['label']} swing)\n"
-            f"Strategy: {best['name']} {best['params']}\n"
-            f"Signal candle closed: {age_txt}\n"
-            f"Entry: {entry:.{dp}f}  (now {now_price:.{dp}f})\n"
-            f"SL: {sl:.{dp}f}\nTP: {tp:.{dp}f}  (RR 1:{TP_ATR / SL_ATR:.1f})\n\n"
-            f"<i>Out-of-sample: Win rate {t['win']:.0%} | PF {t['pf']:.2f} | "
-            f"Sharpe {t['sharpe']:.2f} | Return {t['ret']:.1%} | "
-            f"MaxDD {t['dd']:.1%} | {t['trades']} trades</i>")
-    return {"text": text, "cur": cur, "entry": entry, "sl": sl, "tp": tp,
-            "key": f"{pair}|{tf}|{df.index[sig].isoformat()}"}
 
 
 def strip(t):
@@ -301,12 +539,11 @@ def send_text(text, dry=False, chat=None):
         log.warning("Telegram error (%s): %s", chat, r.text)
 
 
-def send_photo(buf, caption, name, dry=False, chat=None):
+def send_photo(buf, caption, dry=False, chat=None):
     chat = chat or CHAT
     if dry or not (TOKEN and chat):
-        fn = f"chart_{name}.png"
-        open(fn, "wb").write(buf.getvalue())
-        print(strip(caption), f"\n[chart saved: {fn}]\n"); return
+        open("chart_smc.png", "wb").write(buf.getvalue())
+        print(strip(caption), "\n[chart saved: chart_smc.png]\n"); return
     r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
                       data={"chat_id": chat, "caption": caption, "parse_mode": "HTML"},
                       files={"photo": ("chart.png", buf, "image/png")}, timeout=30)
@@ -315,22 +552,25 @@ def send_photo(buf, caption, name, dry=False, chat=None):
         send_text(caption, dry, chat)
 
 
-def send_setup(pair, tf, df, setup, dry=False):
-    targets = [t for t in dict.fromkeys([CHANNEL, CHAT]) if t] or [None]
+def send_setup(sym, m15, setup, src, dry=False):
+    text = build_alert(setup, src, sym)
+    to_channel = setup.get("n_extras", 0) >= CHANNEL_MIN_EXTRAS
+    targets = [t for t in dict.fromkeys([CHANNEL if to_channel else None, CHAT]) if t] or [None]
     try:
-        data = make_chart(pair, TF[tf]["label"], tf, df, setup["cur"],
-                          setup["entry"], setup["sl"], setup["tp"]).getvalue()
+        data = make_chart(m15, setup, sym).getvalue()
     except Exception as e:
         log.exception("chart failed: %s", e)
         data = None
     for t in targets:
-        if data:
-            send_photo(io.BytesIO(data), setup["text"], f"{pair}_{tf}", dry, t)
+        if data and len(text) <= 1000:
+            send_photo(io.BytesIO(data), text, dry, t)
         else:
-            send_text(setup["text"], dry, t)
+            if data:
+                send_photo(io.BytesIO(data), f"<b>{'BUY' if setup['dir'] == 1 else 'SELL'} {sym}</b> chart", dry, t)
+            send_text(text, dry, t)
 
 
-# ---------- memory (so nothing is sent twice) ----------
+# ======================= memory + scan =======================
 def load_state():
     try:
         st = json.load(open(STATE_FILE))
@@ -347,57 +587,63 @@ def save_state(st, now):
     json.dump(st, open(STATE_FILE, "w"), indent=1)
 
 
-# ---------- main scan ----------
+def status_line(sym, res, src):
+    name = {1: "Bullish", -1: "Bearish", 0: "Unclear"}
+    pos = res.get("pos")
+    ptxt = "n/a" if pos is None else f"{pos:.0%}"
+    head = f"<b>{sym}</b>: H4 {name[res['bias']]} | H1 {name[res['h1']]} | {ptxt} of H1 range"
+    if res.get("setup"):
+        return f"{head}\n   ✅ Valid setup found and sent."
+    return f"{head}\n   ⛔ NO TRADE: {res['reason']}"
+
+
 def scan(dry=False):
     now = pd.Timestamp.now(tz="UTC")
-    state_ = load_state()
-    lines, n_sent = [], 0
-    for pair in PAIRS:
+    st = load_state()
+    sent_now, lines = 0, []
+    for sym, cfg in SYMBOLS.items():
         try:
-            data = load(pair, now)
+            data = load_all(sym, now)
         except Exception as e:
-            log.exception("%s data failed: %s", pair, e)
-            lines.append(f"⚠️ {pair}: data error"); continue
-        for tf, cfg in TF.items():
-            tag = f"{pair} {cfg['label']}"
-            df = data.get(tf)
-            try:
-                if df is None or len(df) < cfg["min_bars"]:
-                    lines.append(f"⚠️ {tag}: not enough data"); continue
-                best, closest = best_for_pair(df, cfg["bpy"])
-                if not best:
-                    if closest:
-                        c = closest["test"]
-                        lines.append(f"❌ {tag}: closest = {closest['name']} | WR {c['win']:.0%} | "
-                                     f"PF {c['pf']:.2f} | {c['trades']} trades")
-                    else:
-                        lines.append(f"❌ {tag}: too few trades to test")
-                    continue
-                t = best["test"]
-                cur = int(best["pos"].iloc[-1])
-                status = {1: "long", -1: "short", 0: "flat"}[cur]
-                lines.append(f"✅ {tag}: {best['name']} | WR {t['win']:.0%} | PF {t['pf']:.2f} | {status}")
-                setup = build_setup(pair, tf, df, best, now)
-                if setup and setup["key"] not in state_["sent"]:
-                    send_setup(pair, tf, df, setup, dry)
-                    state_["sent"][setup["key"]] = now.isoformat()
-                    n_sent += 1
-            except Exception as e:
-                log.exception("%s failed: %s", tag, e)
-                lines.append(f"⚠️ {tag}: error")
+            log.exception("%s data load failed: %s", sym, e)
+            data = None
+        if data is None:
+            lines.append(f"<b>{sym}</b>: ⚠️ no usable price data from Yahoo")
+            continue
+        try:
+            res = analyze(data, now, cfg["dp"])
+            line = status_line(sym, res, data["src"])
+            s = res.get("setup")
+            if s:
+                s["key"] = f"{sym}|{s['key']}"
+                if s["key"] not in st["sent"]:
+                    send_setup(sym, data["15m"], s, data["src"], dry)
+                    st["sent"][s["key"]] = now.isoformat()
+                    sent_now += 1
+                else:
+                    line += " (already sent earlier)"
+            lines.append(line)
+        except Exception as e:
+            log.exception("%s analysis failed: %s", sym, e)
+            lines.append(f"<b>{sym}</b>: ⚠️ analysis error ({type(e).__name__})")
+        time.sleep(0.3)           # be gentle with Yahoo
 
     manual = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
     today = now.strftime("%Y-%m-%d")
-    due = now.hour >= HEARTBEAT_HOUR_UTC and state_.get("heartbeat") != today
+    due = now.hour >= HEARTBEAT_HOUR_UTC and st.get("heartbeat") != today
     if dry or manual or due:
-        stamp = now.strftime("%d %b %H:%M UTC")
-        send_text(f"<b>✅ Bot is running</b>\n{stamp}\n"
-                  f"{len(PAIRS)} pairs x 2 timeframes | {n_sent} new setup(s) sent\n"
-                  f"✅ = passed the test | ❌ = closest miss (needs PF {MIN_PF}+)\n\n"
-                  + "\n".join(lines), dry, CHAT)
+        report = "\n".join(lines)
+        head = (f"<b>✅ SMC bot is running</b>\n{now.strftime('%d %b %H:%M UTC')}\n"
+                f"{len(SYMBOLS)} markets | {sent_now} new signal(s) sent\n\n")
+        msg = head + report
+        if len(msg) <= 3900:
+            send_text(msg, dry, CHAT)
+        else:                                    # Telegram limit is 4096 characters
+            send_text(head + "\n".join(lines[:len(lines) // 2]), dry, CHAT)
+            send_text("\n".join(lines[len(lines) // 2:]), dry, CHAT)
         if now.hour >= HEARTBEAT_HOUR_UTC:
-            state_["heartbeat"] = today
-    save_state(state_, now)
+            st["heartbeat"] = today
+    save_state(st, now)
 
 
 if __name__ == "__main__":
