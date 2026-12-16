@@ -51,7 +51,7 @@ DELTA = {"4h": pd.Timedelta("4h"), "1h": pd.Timedelta("1h"),
 # ---- sensitivity: how strict the filters around the core SMC chain are ----
 # The core chain is ALWAYS required: liquidity sweep -> structure break -> order block / FVG
 # -> return to the zone -> M5 confirmation. Stops, 1:2 minimum R:R and the 1% risk rule never change.
-MODE = os.getenv("SMC_MODE", "relaxed")          # "strict" | "balanced" | "relaxed"
+MODE = os.getenv("SMC_MODE", "strict")          # "strict" | "balanced" | "relaxed"
 PRESETS = {
     #            extra confluences | sweep look-back (M15 bars) | bars allowed for break | trigger max age (h)
     #            | premium/discount tolerance | max drift from zone, in R
@@ -59,7 +59,7 @@ PRESETS = {
     "balanced": dict(MIN_EXTRAS=1, SWEEP_LOOKBACK=96,  CONFIRM_BARS=48, MAX_TRIGGER_AGE_H=4.0, PD_LIMIT=0.55, CHASE_R=0.60),
     "relaxed":  dict(MIN_EXTRAS=0, SWEEP_LOOKBACK=128, CONFIRM_BARS=64, MAX_TRIGGER_AGE_H=6.0, PD_LIMIT=0.60, CHASE_R=0.75),
 }
-globals().update(PRESETS.get(MODE, PRESETS["relaxed"]))
+globals().update(PRESETS.get(MODE, PRESETS["strict"]))
 CHANNEL_MIN_EXTRAS = 2       # the public channel only gets Medium/High setups; you get every one
 HEARTBEAT_HOUR_UTC = 8       # daily status goes out on the first run at/after this hour
 SCAN_EVERY_SEC = 300
