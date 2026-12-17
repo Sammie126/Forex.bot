@@ -13,7 +13,8 @@ multi-timeframe analysis. No RSI, MACD, moving averages or Bollinger Bands.
 A signal is sent ONLY when every condition lines up. Otherwise: NO TRADE.
 
 pip install yfinance pandas numpy requests matplotlib
-Env vars: TG_TOKEN, TG_CHAT_ID  (optional: TG_CHANNEL_ID, ACCOUNT_BALANCE)
+Env vars: TG_TOKEN, TG_CHAT_ID  (optional: TG_CHANNEL_ID, ACCOUNT_BALANCE,
+          OANDA_API_KEY [uses OANDA prices when set, otherwise Yahoo], OANDA_ENV = practice|live)
 Run: python forex_bot.py [--once] [--dry]
 
 These rules are NOT backtested. Paper trade first. Not financial advice.
@@ -66,6 +67,10 @@ SCAN_EVERY_SEC = 300
 STATE_FILE = "sent_state.json"
 
 TOKEN, CHAT = os.getenv("TG_TOKEN"), os.getenv("TG_CHAT_ID")
+OANDA_KEY = (os.getenv("OANDA_API_KEY") or "").strip()
+OANDA_ENV = (os.getenv("OANDA_ENV") or "practice").strip().lower()   # a demo token only works on 'practice'
+OANDA_GRAN = {"5m": "M5", "15m": "M15", "1h": "H1", "4h": "H4"}
+ERRORS = {}                  # per-symbol data problems, shown in the daily report
 CHANNEL = os.getenv("TG_CHANNEL_ID", "-1005692328236")   # signals go here AND to you
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("bot")
@@ -119,7 +124,49 @@ def build_timeframes(d5, d15, d1h, now):
     return {k: v.tail(TAIL[k]) for k, v in out.items()}
 
 
+def fetch_oanda(sym, tf):
+    """Completed mid-price candles from OANDA (never includes the still-forming candle)."""
+    inst = f"{sym[:3]}_{sym[3:]}"                       # XAUUSD -> XAU_USD
+    host = "api-fxtrade.oanda.com" if OANDA_ENV == "live" else "api-fxpractice.oanda.com"
+    r = requests.get(f"https://{host}/v3/instruments/{inst}/candles",
+                     params={"granularity": OANDA_GRAN[tf], "count": TAIL[tf], "price": "M"},
+                     headers={"Authorization": f"Bearer {OANDA_KEY}",
+                              "Accept-Datetime-Format": "RFC3339"}, timeout=25)
+    if r.status_code != 200:
+        msg = ""
+        try:
+            msg = str(r.json().get("errorMessage", ""))[:80]
+        except Exception:
+            pass
+        hint = " (is the key from a demo account? set OANDA_ENV=live for a live one)" if r.status_code in (401, 403) else ""
+        raise RuntimeError(f"OANDA error {r.status_code} on {inst} {OANDA_GRAN[tf]} {msg}{hint}")
+    rows = [(c["time"], float(c["mid"]["o"]), float(c["mid"]["h"]),
+             float(c["mid"]["l"]), float(c["mid"]["c"]))
+            for c in r.json().get("candles", []) if c.get("complete")]
+    if not rows:
+        return None
+    df = pd.DataFrame(rows, columns=["time", "open", "high", "low", "close"])
+    df.index = pd.to_datetime(df.pop("time"), utc=True)
+    return df
+
+
 def load_all(sym, now):
+    ERRORS.pop(sym, None)
+    if OANDA_KEY:
+        try:
+            d = {tf: fetch_oanda(sym, tf) for tf in OANDA_GRAN}
+        except Exception as e:
+            ERRORS[sym] = str(e)
+            return None
+        if any(v is None for v in d.values()):
+            ERRORS[sym] = "OANDA returned no candles"
+            return None
+        d = {tf: closed_only(df, DELTA[tf], now).tail(TAIL[tf]) for tf, df in d.items()}
+        if not (len(d["4h"]) >= 60 and len(d["1h"]) >= 200 and len(d["15m"]) >= 300 and len(d["5m"]) >= 300):
+            ERRORS[sym] = "not enough OANDA history"
+            return None
+        d["src"] = "OANDA"
+        return d
     for tk in SYMBOLS[sym]["tickers"]:
         d15 = fetch(tk, "15m", "30d")
         if d15 is None or len(d15) < 300:
@@ -132,6 +179,7 @@ def load_all(sym, now):
                 and len(tfs["15m"]) >= 300 and len(tfs["5m"]) >= 300):
             tfs["src"] = tk
             return tfs
+    ERRORS[sym] = "Yahoo returned no usable data"
     return None
 
 
@@ -475,8 +523,10 @@ def build_alert(s, src, sym):
     if sym == "XAUUSD" and ACCOUNT > 0:
         lots = (ACCOUNT * RISK_PCT / 100) / (s["R"] * POINT_VALUE)
         lines.append(f"Size for 1% of {ACCOUNT:,.0f}: about {lots:.2f} lots (check your broker's contract size).")
-    if sym == "XAUUSD" and src != "XAUUSD=X":
-        lines.append(f"<i>Prices from {src} futures: may differ from your broker's spot gold by a few dollars.</i>")
+    if sym == "XAUUSD" and src == "GC=F":
+        lines.append("<i>Prices from GC=F futures: may differ from your broker's spot gold by a few dollars.</i>")
+    if src == "OANDA":
+        lines.append("<i>Price feed: OANDA (mid prices; real fills use bid/ask).</i>")
     return "\n".join(lines)
 
 
@@ -608,7 +658,7 @@ def scan(dry=False):
             log.exception("%s data load failed: %s", sym, e)
             data = None
         if data is None:
-            lines.append(f"<b>{sym}</b>: ⚠️ no usable price data from Yahoo")
+            lines.append(f"<b>{sym}</b>: ⚠️ no usable price data - {ERRORS.get(sym, 'unknown reason')}")
             continue
         try:
             res = analyze(data, now, cfg["dp"])
