@@ -71,6 +71,10 @@ OANDA_KEY = (os.getenv("OANDA_API_KEY") or "").strip()
 OANDA_ENV = (os.getenv("OANDA_ENV") or "practice").strip().lower()   # a demo token only works on 'practice'
 OANDA_GRAN = {"5m": "M5", "15m": "M15", "1h": "H1", "4h": "H4"}
 ERRORS = {}                  # per-symbol data problems, shown in the daily report
+NOTES = {}                   # per-symbol notices (e.g. "using the backup feed")
+DERIV_ON = os.getenv("DERIV_FEED", "on").strip().lower() != "off"
+DERIV_URL = "wss://ws.derivws.com/websockets/v3?app_id=1089"       # public price data, no account needed
+DERIV_GRAN = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400}
 CHANNEL = os.getenv("TG_CHANNEL_ID", "-1005692328236")   # signals go here AND to you
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("bot")
@@ -150,23 +154,52 @@ def fetch_oanda(sym, tf):
     return df
 
 
-def load_all(sym, now):
-    ERRORS.pop(sym, None)
-    if OANDA_KEY:
+def fetch_deriv(sym):
+    """Completed + forming candles from Deriv's free public feed (the forming one is dropped later)."""
+    try:
+        import websocket                          # pip install websocket-client
+    except ImportError:
+        raise RuntimeError("websocket-client is not installed")
+    ws = websocket.create_connection(DERIV_URL, timeout=20)
+    out = {}
+    try:
+        for n, (tf, gran) in enumerate(DERIV_GRAN.items(), start=1):
+            ws.send(json.dumps({"ticks_history": f"frx{sym}", "adjust_start_time": 1, "count": TAIL[tf],
+                                "end": "latest", "start": 1, "style": "candles",
+                                "granularity": gran, "req_id": n}))
+            resp = None
+            for _ in range(10):
+                msg = json.loads(ws.recv())
+                if msg.get("req_id") == n:
+                    resp = msg
+                    break
+            if resp is None:
+                raise RuntimeError(f"no answer for {tf}")
+            if resp.get("error"):
+                raise RuntimeError(str(resp["error"].get("message", "request rejected"))[:80])
+            rows = resp.get("candles") or []
+            if not rows:
+                raise RuntimeError(f"no {tf} candles")
+            df = pd.DataFrame(rows)
+            df.index = pd.to_datetime(df["epoch"], unit="s", utc=True)
+            out[tf] = df[["open", "high", "low", "close"]].astype(float)
+    finally:
         try:
-            d = {tf: fetch_oanda(sym, tf) for tf in OANDA_GRAN}
-        except Exception as e:
-            ERRORS[sym] = str(e)
-            return None
-        if any(v is None for v in d.values()):
-            ERRORS[sym] = "OANDA returned no candles"
-            return None
-        d = {tf: closed_only(df, DELTA[tf], now).tail(TAIL[tf]) for tf, df in d.items()}
-        if not (len(d["4h"]) >= 60 and len(d["1h"]) >= 200 and len(d["15m"]) >= 300 and len(d["5m"]) >= 300):
-            ERRORS[sym] = "not enough OANDA history"
-            return None
-        d["src"] = "OANDA"
-        return d
+            ws.close()
+        except Exception:
+            pass
+    return out
+
+
+def _finish(d, now, src):
+    d = {tf: closed_only(df, DELTA[tf], now).tail(TAIL[tf]) for tf, df in d.items()}
+    if not (len(d["4h"]) >= 60 and len(d["1h"]) >= 200 and len(d["15m"]) >= 300 and len(d["5m"]) >= 300):
+        raise RuntimeError("not enough history")
+    d["src"] = src
+    return d
+
+
+def _yahoo(sym, now):
     for tk in SYMBOLS[sym]["tickers"]:
         d15 = fetch(tk, "15m", "30d")
         if d15 is None or len(d15) < 300:
@@ -179,7 +212,33 @@ def load_all(sym, now):
                 and len(tfs["15m"]) >= 300 and len(tfs["5m"]) >= 300):
             tfs["src"] = tk
             return tfs
-    ERRORS[sym] = "Yahoo returned no usable data"
+    return None
+
+
+def load_all(sym, now):
+    """Price data, best source first: OANDA (if a key is set) -> Deriv -> Yahoo."""
+    ERRORS.pop(sym, None)
+    NOTES.pop(sym, None)
+    problems = []
+    if OANDA_KEY:
+        try:
+            d = {tf: fetch_oanda(sym, tf) for tf in OANDA_GRAN}
+            if any(v is None for v in d.values()):
+                raise RuntimeError("OANDA returned no candles")
+            return _finish(d, now, "OANDA")
+        except Exception as e:
+            problems.append(str(e)[:120])
+    if DERIV_ON:
+        try:
+            return _finish(fetch_deriv(sym), now, "Deriv")
+        except Exception as e:
+            problems.append(f"Deriv: {str(e)[:100]}")
+    d = _yahoo(sym, now)
+    if d is not None:
+        if problems:
+            NOTES[sym] = f"price data from the Yahoo backup ({problems[-1]})"
+        return d
+    ERRORS[sym] = "; ".join(problems + ["Yahoo returned no usable data"])
     return None
 
 
@@ -518,6 +577,9 @@ def build_alert(s, src, sym):
         f"Extras: {', '.join(s['extras'])}.</i>",
         "Risk max 1% per trade. Never widen the stop.",
     ]
+    if s.get("price_now") is not None:
+        i = next((j for j, l in enumerate(lines) if l.startswith("Entry zone")), 3)
+        lines.insert(i + 1, f"Price now: {f(s['price_now'])}  (data: {src})")
     if s.get("n_extras", 0) < 2:
         lines.insert(1, "⚠️ Low confidence: core SMC chain is complete but few extra confluences. Consider a smaller size or skipping.")
     if sym == "XAUUSD" and ACCOUNT > 0:
@@ -650,7 +712,8 @@ def status_line(sym, res, src):
 def scan(dry=False):
     now = pd.Timestamp.now(tz="UTC")
     st = load_state()
-    sent_now, lines = 0, []
+    sent_now, lines, srcs = 0, [], set()
+    price_check, h4_opens = [], ""
     for sym, cfg in SYMBOLS.items():
         try:
             data = load_all(sym, now)
@@ -660,11 +723,20 @@ def scan(dry=False):
         if data is None:
             lines.append(f"<b>{sym}</b>: ⚠️ no usable price data - {ERRORS.get(sym, 'unknown reason')}")
             continue
+        srcs.add(data["src"] if data["src"] in ("OANDA", "Deriv") else "Yahoo")
+        c5, t5 = data["5m"].iloc[-1], data["5m"].index[-1]
+        price_check.append(f"{sym}  {t5:%H:%M}  O {c5.open:.{cfg['dp']}f}  H {c5.high:.{cfg['dp']}f}  "
+                           f"L {c5.low:.{cfg['dp']}f}  C {c5.close:.{cfg['dp']}f}")
+        if not h4_opens:
+            h4_opens = ", ".join(f"{t:%H:%M}" for t in data["4h"].index[-4:])
         try:
             res = analyze(data, now, cfg["dp"])
             line = status_line(sym, res, data["src"])
+            if NOTES.get(sym):
+                line += f"\n   ℹ️ {NOTES[sym]}"
             s = res.get("setup")
             if s:
+                s["price_now"] = float(data["5m"].close.iloc[-1])
                 s["key"] = f"{sym}|{s['key']}"
                 if s["key"] not in st["sent"]:
                     send_setup(sym, data["15m"], s, data["src"], dry)
@@ -687,7 +759,8 @@ def scan(dry=False):
     if dry or manual or due:
         report = "\n".join(lines)
         head = (f"<b>✅ SMC bot is running</b>\n{now.strftime('%d %b %H:%M UTC')}\n"
-                f"{len(SYMBOLS)} markets | {sent_now} new signal(s) sent\n\n")
+                f"{len(SYMBOLS)} markets | {sent_now} new signal(s) sent\n"
+                f"Price data: {', '.join(sorted(srcs)) or 'none'}\n\n")
         msg = head + report
         if len(msg) <= 3900:
             send_text(msg, dry, CHAT)
@@ -696,6 +769,12 @@ def scan(dry=False):
             send_text("\n".join(lines[len(lines) // 2:]), dry, CHAT)
         if now.hour >= HEARTBEAT_HOUR_UTC:
             st["heartbeat"] = today
+    if (manual or dry) and price_check:
+        send_text("<b>📏 Price check</b>  (last CLOSED 5-minute candle, times in UTC)\n"
+                  + "\n".join(price_check)
+                  + f"\n\n4-hour candles open at (UTC): {h4_opens}\n"
+                  + "Compare with the same candle on your FBS or Headway chart. "
+                  + "Your chart time = UTC + your broker's server offset.", dry, CHAT)
     save_state(st, now)
 
 
