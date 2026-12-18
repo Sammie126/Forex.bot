@@ -1,0 +1,56 @@
+name: Backtest
+on:
+  workflow_dispatch:
+    inputs:
+      years:
+        description: "years of history to test"
+        default: "3"
+      step_min:
+        description: "minutes between checks (live bot uses 15)"
+        default: "30"
+      mode:
+        description: "strict, balanced or relaxed"
+        default: "strict"
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        symbol: [XAUUSD, EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD, USDCHF, NZDUSD, EURJPY, GBPJPY]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install yfinance pandas numpy requests matplotlib websocket-client
+      - run: python backtest.py replay --symbol ${{ matrix.symbol }} --years ${{ inputs.years }} --step ${{ inputs.step_min }}
+        env:
+          SMC_MODE: ${{ inputs.mode }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bt-${{ matrix.symbol }}
+          path: |
+            bt_trades_${{ matrix.symbol }}.csv
+            bt_meta_${{ matrix.symbol }}.json
+  report:
+    needs: replay
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install yfinance pandas numpy requests matplotlib
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bt-*
+          merge-multiple: true
+      - run: python backtest.py report
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
