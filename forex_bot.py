@@ -120,6 +120,30 @@ def fetch(ticker, interval, period):
     return df
 
 
+def drop_flat_runs(df, min_run):
+    """Remove stretches of zero-range candles. When a market is closed the feed can repeat the last
+    price (open = high = low = close). That is not trading, and it would distort ATR and fool the
+    'market closed' check. A single flat candle in a quiet market is kept; only runs are dropped."""
+    flat = (df["high"].values == df["low"].values)
+    if not flat.any():
+        return df
+    keep, i, n = np.ones(len(df), bool), 0, len(df)
+    while i < n:
+        if flat[i]:
+            j = i
+            while j < n and flat[j]:
+                j += 1
+            if j - i >= min_run:
+                keep[i:j] = False
+            i = j
+        else:
+            i += 1
+    return df[keep]
+
+
+FLAT_RUN = {"5m": 6, "15m": 2, "1h": 2, "4h": 2}      # how many flat candles in a row count as 'closed'
+
+
 def closed_only(df, delta, now):
     return df[df.index + delta <= now]
 
@@ -201,7 +225,7 @@ def _fetch_deriv_at(sym, url):
                 raise RuntimeError(f"no {tf} candles")
             df = pd.DataFrame(rows)
             df.index = pd.to_datetime(df["epoch"], unit="s", utc=True)
-            out[tf] = df[["open", "high", "low", "close"]].astype(float)
+            out[tf] = drop_flat_runs(df[["open", "high", "low", "close"]].astype(float), FLAT_RUN[tf])
     finally:
         try:
             ws.close()

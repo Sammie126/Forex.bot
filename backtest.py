@@ -108,6 +108,9 @@ def download_m5(sym, years):
     df = pd.concat(chunks).drop_duplicates("epoch").sort_values("epoch")
     df.index = pd.to_datetime(df["epoch"], unit="s", utc=True)
     df = df[["open", "high", "low", "close"]].astype(float)
+    before = len(df)
+    df = fb.drop_flat_runs(df, fb.FLAT_RUN["5m"])          # weekends / closures the feed pads with flat candles
+    print(f"{sym}: removed {before - len(df)} flat (market-closed) candles of {before}", flush=True)
     return df[df.index + fb.DELTA["5m"] <= pd.Timestamp.now(tz="UTC")]
 
 
