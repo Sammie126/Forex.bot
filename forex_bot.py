@@ -73,7 +73,17 @@ OANDA_GRAN = {"5m": "M5", "15m": "M15", "1h": "H1", "4h": "H4"}
 ERRORS = {}                  # per-symbol data problems, shown in the daily report
 NOTES = {}                   # per-symbol notices (e.g. "using the backup feed")
 DERIV_ON = os.getenv("DERIV_FEED", "on").strip().lower() != "off"
-DERIV_URL = "wss://ws.derivws.com/websockets/v3?app_id=1089"       # public price data, no account needed
+DERIV_URLS = [                                                     # public price data, no account needed
+    "wss://api.derivws.com/trading/v1/options/ws/public",        # Deriv's new public feed
+    "wss://ws.binaryws.com/websockets/v3?app_id=1089",           # older address, still documented
+    "wss://ws.derivws.com/websockets/v3?app_id=1089",            # original address (gave Cloudflare error 1016)
+]
+DERIV_URL = DERIV_URLS[0]
+DERIV_WORKING, DERIV_DEAD, DERIV_PROBLEMS = {}, set(), []       # remembered during one run
+
+
+class DerivUnreachable(Exception):
+    pass
 DERIV_GRAN = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400}
 CHANNEL = os.getenv("TG_CHANNEL_ID", "-1005692328236")   # signals go here AND to you
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -154,25 +164,34 @@ def fetch_oanda(sym, tf):
     return df
 
 
-def fetch_deriv(sym):
+def _ask(ws, req):
+    """Send one request and return the matching answer (or None)."""
+    ws.send(json.dumps(req))
+    for _ in range(20):
+        msg = json.loads(ws.recv())
+        if msg.get("req_id") == req["req_id"] or "candles" in msg or "error" in msg:
+            return msg
+    return None
+
+
+def _fetch_deriv_at(sym, url):
     """Completed + forming candles from Deriv's free public feed (the forming one is dropped later)."""
     try:
         import websocket                          # pip install websocket-client
     except ImportError:
         raise RuntimeError("websocket-client is not installed")
-    ws = websocket.create_connection(DERIV_URL, timeout=20)
+    try:
+        ws = websocket.create_connection(url, timeout=20)
+    except Exception as e:
+        raise DerivUnreachable(f"{url.split('/')[2]}: cannot connect ({str(e)[:60]})")
     out = {}
     try:
         for n, (tf, gran) in enumerate(DERIV_GRAN.items(), start=1):
-            ws.send(json.dumps({"ticks_history": f"frx{sym}", "adjust_start_time": 1, "count": TAIL[tf],
-                                "end": "latest", "start": 1, "style": "candles",
-                                "granularity": gran, "req_id": n}))
-            resp = None
-            for _ in range(10):
-                msg = json.loads(ws.recv())
-                if msg.get("req_id") == n:
-                    resp = msg
-                    break
+            base = {"ticks_history": f"frx{sym}", "count": TAIL[tf], "end": "latest",
+                    "style": "candles", "granularity": gran}
+            resp = _ask(ws, {**base, "adjust_start_time": 1, "start": 1, "req_id": n * 2})
+            if resp is not None and resp.get("error"):        # the newer feed can be stricter: retry the plain form
+                resp = _ask(ws, {**base, "req_id": n * 2 + 1})
             if resp is None:
                 raise RuntimeError(f"no answer for {tf}")
             if resp.get("error"):
@@ -189,6 +208,25 @@ def fetch_deriv(sym):
         except Exception:
             pass
     return out
+
+
+def fetch_deriv(sym):
+    """Try each known Deriv address; the first one that returns candles wins and is remembered."""
+    urls = [DERIV_WORKING["url"]] if DERIV_WORKING.get("url") else []
+    urls += [u for u in DERIV_URLS if u not in urls and u not in DERIV_DEAD]
+    if not urls:
+        raise RuntimeError("no Deriv address works: " + "; ".join(DERIV_PROBLEMS[-3:]))
+    for u in urls:
+        try:
+            out = _fetch_deriv_at(sym, u)
+            DERIV_WORKING["url"] = u
+            return out
+        except DerivUnreachable as e:
+            DERIV_DEAD.add(u)
+            DERIV_PROBLEMS.append(str(e))
+        except Exception as e:
+            DERIV_PROBLEMS.append(f"{u.split('/')[2]}: {str(e)[:70]}")
+    raise RuntimeError("; ".join(DERIV_PROBLEMS[-3:]))
 
 
 def _finish(d, now, src):

@@ -40,25 +40,57 @@ DAY = pd.Timedelta(days=1)
 
 
 # ======================= data =======================
-def download_m5(sym, years):
-    """Page backwards through Deriv's free M5 candle history (5000 candles per request)."""
+# Deriv's free public price feed. The ORIGINAL address (ws.derivws.com) is dead (Cloudflare error 1016).
+DERIV_URLS = ["wss://api.derivws.com/trading/v1/options/ws/public",       # Deriv's new public feed (no account)
+              "wss://ws.binaryws.com/websockets/v3?app_id=1089"]          # older documented address
+
+
+def _connect():
     import websocket
+    problems = []
+    for u in DERIV_URLS:
+        try:
+            return websocket.create_connection(u, timeout=30), u
+        except Exception as e:
+            problems.append(f"{u.split('/')[2]}: {str(e)[:90]}")
+    raise RuntimeError("cannot connect to any Deriv address -> " + " | ".join(problems))
+
+
+def _request(var, sym, end, n):
+    """Three request styles, from the old API's habits to the strictest new-API form."""
+    base = {"ticks_history": f"frx{sym}", "end": end, "style": "candles", "granularity": 300, "req_id": n}
+    if var == 0:
+        return {**base, "count": 5000, "adjust_start_time": 1, "start": 1}
+    if var == 1:
+        return {**base, "count": 5000}
+    return {**base, "count": 1000, "subscribe": 0}
+
+
+def download_m5(sym, years):
+    """Page backwards through Deriv's free M5 candle history."""
     target = int((pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=365 * years)).timestamp())
-    ws = websocket.create_connection(fb.DERIV_URL, timeout=30)
-    end, chunks, n = "latest", [], 0
+    ws, url = _connect()
+    print(f"{sym}: connected to {url.split('/')[2]}", flush=True)
+    end, chunks, n, var, last_err = "latest", [], 0, 0, None
     try:
         while True:
             n += 1
-            ws.send(json.dumps({"ticks_history": f"frx{sym}", "adjust_start_time": 1, "count": 5000,
-                                "end": end, "start": 1, "style": "candles", "granularity": 300, "req_id": n}))
             resp = None
             for _ in range(20):
-                msg = json.loads(ws.recv())
-                if msg.get("req_id") == n:
-                    resp = msg
-                    break
+                ws.send(json.dumps(_request(var, sym, end, n)))
+                for _ in range(20):
+                    msg = json.loads(ws.recv())
+                    if msg.get("req_id") == n or "candles" in msg or "error" in msg:
+                        resp = msg
+                        break
+                if resp is not None and resp.get("error") and var < 2:
+                    last_err, var, resp = resp["error"], var + 1, None      # retry the same page, simpler request
+                    n += 1
+                    continue
+                break
             if resp is None or resp.get("error"):
-                print("download stopped:", (resp or {}).get("error"))
+                last_err = (resp or {}).get("error", last_err)
+                print("download stopped:", last_err, flush=True)
                 break
             rows = resp.get("candles") or []
             if not rows:
@@ -72,7 +104,7 @@ def download_m5(sym, years):
     finally:
         ws.close()
     if not chunks:
-        raise RuntimeError("no candles downloaded")
+        raise RuntimeError(f"no candles downloaded from {url.split('/')[2]}: {last_err}")
     df = pd.concat(chunks).drop_duplicates("epoch").sort_values("epoch")
     df.index = pd.to_datetime(df["epoch"], unit="s", utc=True)
     df = df[["open", "high", "low", "close"]].astype(float)
@@ -260,7 +292,15 @@ def verdict(st):
 def cmd_report(a):
     files = sorted(glob.glob("bt_trades_*.csv"))
     if not files:
-        print("no trade files found"); return
+        msg = ("📊 SMC backtest FAILED: none of the 10 market jobs produced results. "
+               "Open the Backtest run on GitHub, tap a red job, and read the last lines of the "
+               "'Run python backtest.py replay' step. Most often the price download is being refused.")
+        print(msg)
+        tok, chat = os.getenv("TG_TOKEN"), os.getenv("TG_CHAT_ID")
+        if tok and chat:
+            import requests
+            requests.post(f"https://api.telegram.org/bot{tok}/sendMessage", json={"chat_id": chat, "text": msg}, timeout=20)
+        return
     df = pd.concat([pd.read_csv(f, parse_dates=["t", "t_exit"]) for f in files])
     metas = [json.load(open(f)) for f in sorted(glob.glob("bt_meta_*.json"))]
     yrs = [m["years_got"] for m in metas]
