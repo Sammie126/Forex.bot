@@ -19,7 +19,9 @@ Trade rules that must be assumed (the bot only sends alerts, it does not manage 
 
 COSTS BELOW ARE ASSUMPTIONS. Replace them with your broker's real average spreads.
 """
-import os, sys, json, glob, argparse, time
+import os, sys, json, glob, argparse, time, lzma
+import concurrent.futures as cf
+import requests
 import numpy as np
 import pandas as pd
 
@@ -112,6 +114,135 @@ def download_m5(sym, years):
     df = fb.drop_flat_runs(df, fb.FLAT_RUN["5m"])          # weekends / closures the feed pads with flat candles
     print(f"{sym}: removed {before - len(df)} flat (market-closed) candles of {before}", flush=True)
     return df[df.index + fb.DELTA["5m"] <= pd.Timestamp.now(tz="UTC")]
+
+
+# ======================= long history: Dukascopy (free, no account) =======================
+# 1-minute candle files, one per day. Because I cannot see the real files from here, the reader
+# does NOT assume the column order or the price scale: it works both out from the data itself and
+# then cross-checks the result against Deriv's recent candles.
+DUKA_URL = "https://datafeed.dukascopy.com/datafeed"
+PRICE_RANGE = {"XAUUSD": (1200, 5500), "EURUSD": (0.85, 1.45), "GBPUSD": (1.0, 1.7), "USDJPY": (90, 180),
+               "AUDUSD": (0.5, 0.95), "USDCAD": (1.1, 1.6), "USDCHF": (0.75, 1.1), "NZDUSD": (0.5, 0.9),
+               "EURJPY": (110, 195), "GBPJPY": (125, 230)}
+_REC = np.dtype([("t", ">i4"), ("a", ">i4"), ("b", ">i4"), ("c", ">i4"), ("d", ">i4"), ("v", ">f4")])
+
+
+def _duka_get(sym, day):
+    """One day of M1 candles as raw bytes. b'' = no trading that day. None = failed after retries."""
+    url = f"{DUKA_URL}/{sym}/{day:%Y}/{day.month - 1:02d}/{day:%d}/BID_candles_min_1.bi5"
+    for attempt in range(4):
+        try:
+            r = requests.get(url, timeout=30)
+            if r.status_code == 404:
+                return day, b""
+            if r.status_code == 200:
+                return day, (lzma.decompress(r.content) if r.content else b"")
+        except Exception:
+            pass
+        time.sleep(1.5 * (attempt + 1))
+    return day, None
+
+
+def _assign_ohlc(X, ts):
+    """X = 4 integer columns. Work out which is high, low, open, close from the data itself."""
+    is_max = (X == X.max(axis=0)).mean(axis=1)
+    is_min = (X == X.min(axis=0)).mean(axis=1)
+    hi, lo = int(is_max.argmax()), int(is_min.argmax())
+    if hi == lo or is_max[hi] < 0.99 or is_min[lo] < 0.99:
+        raise RuntimeError("cannot tell which column is high/low (file layout not as expected)")
+    rest = [i for i in range(4) if i not in (hi, lo)]
+    cont = np.diff(ts) == 60                                   # consecutive minutes: open[t] should equal close[t-1]
+    def gap(o, c):
+        return float(np.abs(X[o][1:][cont] - X[c][:-1][cont]).mean())
+    o, c = (rest[0], rest[1]) if gap(rest[0], rest[1]) <= gap(rest[1], rest[0]) else (rest[1], rest[0])
+    return o, hi, lo, c
+
+
+def _infer_scale(sym, close_int):
+    lo, hi = PRICE_RANGE[sym]
+    med = float(np.median(close_int))
+    for sc in (10, 100, 1_000, 10_000, 100_000, 1_000_000):
+        if lo <= med / sc <= hi:
+            return sc
+    raise RuntimeError(f"cannot work out the price scale (median raw value {med:.0f})")
+
+
+def download_dukascopy(sym, years, workers=8):
+    days = [pd.Timestamp.now(tz="UTC").tz_localize(None).normalize() - (i + 1) * DAY for i in range(int(365 * years))]
+    days = sorted(d for d in days if d.weekday() != 5)         # no trading on Saturdays
+    with cf.ThreadPoolExecutor(workers) as ex:
+        got = list(ex.map(lambda d: _duka_get(sym, d), days))
+    failed = sum(1 for _, raw in got if raw is None)
+    have = [(d, raw) for d, raw in got if raw]
+    print(f"{sym}: Dukascopy {len(have)} trading days downloaded, {len(days) - len(have) - failed} without data, {failed} failed", flush=True)
+    if failed > 0.05 * len(days) or len(have) < 0.5 * len(days) * 5 / 6:
+        raise RuntimeError(f"Dukascopy download incomplete ({failed} failed, {len(have)} usable of {len(days)} days)")
+    ts, cols = [], [[], [], [], []]
+    for d, raw in have:
+        if len(raw) % 24:
+            continue
+        rec = np.frombuffer(raw, dtype=_REC)
+        ts.append(int(d.tz_localize("UTC").timestamp()) + rec["t"].astype(np.int64))
+        for i, k in enumerate("abcd"):
+            cols[i].append(rec[k].astype(np.int64))
+    ts, X = np.concatenate(ts), np.vstack([np.concatenate(c) for c in cols])
+    o, h, l, c = _assign_ohlc(X, ts)
+    scale = _infer_scale(sym, X[c])
+    m1 = pd.DataFrame({"open": X[o] / scale, "high": X[h] / scale, "low": X[l] / scale, "close": X[c] / scale},
+                      index=pd.to_datetime(ts, unit="s", utc=True)).sort_index()
+    m1 = m1[~m1.index.duplicated()]
+    m1 = m1[(m1.low > 0) & (m1.high >= m1.low)]
+    agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
+    m5 = m1.resample("5min").agg(agg).dropna()
+    before = len(m5)
+    m5 = fb.drop_flat_runs(m5, fb.FLAT_RUN["5m"])
+    m5 = m5[m5.index + fb.DELTA["5m"] <= pd.Timestamp.now(tz="UTC")]
+    info = {"source": "dukascopy", "scale": scale, "layout": "open,high,low,close = cols %d,%d,%d,%d" % (o, h, l, c),
+            "flat_removed": before - len(m5), "shift_hours": 0, "overlap_diff": None, "overlap_bars": 0}
+    # cross-check against Deriv's recent candles: catches a wrong price scale or a time offset
+    try:
+        ref = download_m5(sym, 0.08)
+        best = None
+        for hrs in range(-4, 5):
+            sh = m5.close.copy()
+            sh.index = sh.index + pd.Timedelta(hours=hrs)
+            j = ref.close.to_frame("r").join(sh.to_frame("d"), how="inner")
+            if len(j) >= 500:
+                diff = float((j.r - j.d).abs().median() / j.r.median())
+                if best is None or diff < best[1]:
+                    best = (hrs, diff, len(j))
+                if hrs == 0:
+                    zero = (diff, len(j))
+        if best:
+            if best[0] != 0 and best[1] < 0.5 * zero[0]:
+                m5.index = m5.index + pd.Timedelta(hours=best[0])
+                info["shift_hours"] = best[0]
+                print(f"{sym}: Dukascopy times were off by {best[0]}h, corrected", flush=True)
+            use = best if info["shift_hours"] else (0, zero[0], zero[1])
+            info["overlap_diff"], info["overlap_bars"] = use[1], use[2]
+            print(f"{sym}: Dukascopy vs Deriv over {use[2]} candles: median difference {use[1]:.4%} of price", flush=True)
+            if use[1] > 0.005:
+                raise RuntimeError(f"Dukascopy prices disagree with Deriv by {use[1]:.2%} - not trusting this data")
+        else:
+            print(f"{sym}: not enough overlap with Deriv to cross-check", flush=True)
+    except RuntimeError as e:
+        if "not trusting" in str(e):
+            raise
+        print(f"{sym}: could not cross-check against Deriv ({str(e)[:80]})", flush=True)
+    return m5, info
+
+
+def get_history(sym, years, source="auto"):
+    """Long history from Dukascopy; Deriv (short history) only as a fallback."""
+    if source in ("auto", "dukascopy"):
+        try:
+            return download_dukascopy(sym, years)
+        except Exception as e:
+            print(f"{sym}: Dukascopy failed ({type(e).__name__}: {str(e)[:160]})", flush=True)
+            if source == "dukascopy":
+                raise
+            print(f"{sym}: falling back to Deriv - history will be SHORT", flush=True)
+    return download_m5(sym, years), {"source": "deriv"}
 
 
 class Frames:
@@ -243,7 +374,7 @@ def build_trades(sym, sigs, m5):
 
 def cmd_replay(a):
     sym = a.symbol
-    m5 = download_m5(sym, a.years)
+    m5, info = get_history(sym, a.years, a.source)
     first, last = m5.index[0], m5.index[-1]
     got_years = (last - first) / (365 * DAY)
     print(f"{sym}: {len(m5)} M5 candles, {first:%Y-%m-%d} -> {last:%Y-%m-%d} ({got_years:.2f} years)")
@@ -253,7 +384,7 @@ def cmd_replay(a):
     df = build_trades(sym, sigs, m5)
     df.to_csv(f"bt_trades_{sym}.csv", index=False)
     json.dump({"sym": sym, "years_requested": a.years, "years_got": round(got_years, 2),
-               "start": str(start), "end": str(last), "signals": len(sigs), "mode": fb.MODE, "step_min": a.step},
+               "start": str(start), "end": str(last), "signals": len(sigs), "mode": fb.MODE, "step_min": a.step, **info},
               open(f"bt_meta_{sym}.json", "w"))
 
 
@@ -327,8 +458,12 @@ def cmd_report(a):
         return stats(done["r"].values, done["rr_plan"].values, cost_r, months), x
 
     lines = []
-    hdr = f"📊 SMC backtest | mode {mode} | {span_years:.1f} years of M5 data | {len(files)} markets | step {step} min"
+    sources = sorted({m.get("source", "deriv") for m in metas})
+    diffs = [m["overlap_diff"] for m in metas if m.get("overlap_diff") is not None]
+    hdr = f"📊 SMC backtest | mode {mode} | {span_years:.1f} years of M5 data ({'/'.join(sources)}) | {len(files)} markets | step {step} min"
     lines.append(hdr)
+    if diffs:
+        lines.append(f"Data check vs Deriv's recent candles: median price difference up to {max(diffs):.3%} (tiny = good).")
     if span_years < 3:
         lines.append(f"⚠️ Only {span_years:.1f} years of history were available, below the 3-year target. Treat results as weak evidence.")
     head_st, head_x = combo("base", "V1", "market")
@@ -375,6 +510,7 @@ if __name__ == "__main__":
     r = sp.add_parser("replay")
     r.add_argument("--symbol", required=True, choices=list(fb.SYMBOLS))
     r.add_argument("--years", type=float, default=3)
+    r.add_argument("--source", choices=["auto", "dukascopy", "deriv"], default="auto")
     r.add_argument("--step", type=int, default=60, help="minutes between checks (live bot checks every 15)")
     sp.add_parser("report")
     a = ap.parse_args()
