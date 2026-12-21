@@ -127,18 +127,32 @@ PRICE_RANGE = {"XAUUSD": (1200, 5500), "EURUSD": (0.85, 1.45), "GBPUSD": (1.0, 1
 _REC = np.dtype([("t", ">i4"), ("a", ">i4"), ("b", ">i4"), ("c", ">i4"), ("d", ">i4"), ("v", ">f4")])
 
 
+DUKA_WHY = {}                                  # reason -> count, shown if the download fails
+DUKA_HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+                "Accept": "*/*"}
+
+
+def _why(reason):
+    DUKA_WHY[reason] = DUKA_WHY.get(reason, 0) + 1
+
+
 def _duka_get(sym, day):
     """One day of M1 candles as raw bytes. b'' = no trading that day. None = failed after retries."""
     url = f"{DUKA_URL}/{sym}/{day:%Y}/{day.month - 1:02d}/{day:%d}/BID_candles_min_1.bi5"
     for attempt in range(4):
         try:
-            r = requests.get(url, timeout=30)
+            r = requests.get(url, timeout=30, headers=DUKA_HEADERS)
             if r.status_code == 404:
                 return day, b""
             if r.status_code == 200:
-                return day, (lzma.decompress(r.content) if r.content else b"")
-        except Exception:
-            pass
+                try:
+                    return day, (lzma.decompress(r.content) if r.content else b"")
+                except Exception as e:
+                    _why(f"file would not decompress ({type(e).__name__})")
+            else:
+                _why(f"HTTP {r.status_code}")
+        except Exception as e:
+            _why(f"{type(e).__name__}: {str(e)[:70]}")
         time.sleep(1.5 * (attempt + 1))
     return day, None
 
@@ -176,7 +190,8 @@ def download_dukascopy(sym, years, workers=8):
     have = [(d, raw) for d, raw in got if raw]
     print(f"{sym}: Dukascopy {len(have)} trading days downloaded, {len(days) - len(have) - failed} without data, {failed} failed", flush=True)
     if failed > 0.05 * len(days) or len(have) < 0.5 * len(days) * 5 / 6:
-        raise RuntimeError(f"Dukascopy download incomplete ({failed} failed, {len(have)} usable of {len(days)} days)")
+        top = ", ".join(f"{k} x{v}" for k, v in sorted(DUKA_WHY.items(), key=lambda kv: -kv[1])[:3]) or "no detail"
+        raise RuntimeError(f"Dukascopy download incomplete ({failed} failed, {len(have)} usable of {len(days)} days). Reasons: {top}")
     ts, cols = [], [[], [], [], []]
     for d, raw in have:
         if len(raw) % 24:
