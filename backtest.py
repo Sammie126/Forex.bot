@@ -139,22 +139,45 @@ def _why(reason):
 def _duka_get(sym, day):
     """One day of M1 candles as raw bytes. b'' = no trading that day. None = failed after retries."""
     url = f"{DUKA_URL}/{sym}/{day:%Y}/{day.month - 1:02d}/{day:%d}/BID_candles_min_1.bi5"
-    for attempt in range(4):
+    for attempt in range(5):
         try:
-            r = requests.get(url, timeout=30, headers=DUKA_HEADERS)
+            r = requests.get(url, timeout=25, headers=DUKA_HEADERS)
             if r.status_code == 404:
+                time.sleep(0.1)
                 return day, b""
             if r.status_code == 200:
                 try:
-                    return day, (lzma.decompress(r.content) if r.content else b"")
+                    raw = lzma.decompress(r.content) if r.content else b""
+                    time.sleep(0.15)                       # be polite: the server rate-limits (HTTP 503)
+                    return day, raw
                 except Exception as e:
                     _why(f"file would not decompress ({type(e).__name__})")
             else:
                 _why(f"HTTP {r.status_code}")
         except Exception as e:
             _why(f"{type(e).__name__}: {str(e)[:70]}")
-        time.sleep(1.5 * (attempt + 1))
+        time.sleep(2 * 2 ** attempt)                       # 2, 4, 8, 16, 32 seconds
     return day, None
+
+
+def _duka_fetch_all(sym, days, workers=3, passes=4, max_minutes=35):
+    """Download every day. Slow and steady, then go back for the days that failed (with fewer workers)."""
+    got, todo, t0 = {}, list(days), time.time()
+    for p_ in range(passes):
+        if not todo:
+            break
+        with cf.ThreadPoolExecutor(workers if p_ == 0 else 2) as ex:
+            for d, raw in ex.map(lambda d: _duka_get(sym, d), todo):
+                if raw is not None:
+                    got[d] = raw
+        todo = [d for d in days if d not in got]
+        print(f"{sym}: pass {p_ + 1}: {len(got)} of {len(days)} days downloaded, {len(todo)} still missing", flush=True)
+        if todo and (time.time() - t0) / 60 > max_minutes:
+            print(f"{sym}: time limit reached, stopping retries", flush=True)
+            break
+        if todo:
+            time.sleep(30)                                 # let the server cool down
+    return got, todo
 
 
 def _assign_ohlc(X, ts):
@@ -181,17 +204,19 @@ def _infer_scale(sym, close_int):
     raise RuntimeError(f"cannot work out the price scale (median raw value {med:.0f})")
 
 
-def download_dukascopy(sym, years, workers=8):
+def download_dukascopy(sym, years, workers=3):
     days = [pd.Timestamp.now(tz="UTC").tz_localize(None).normalize() - (i + 1) * DAY for i in range(int(365 * years))]
     days = sorted(d for d in days if d.weekday() != 5)         # no trading on Saturdays
-    with cf.ThreadPoolExecutor(workers) as ex:
-        got = list(ex.map(lambda d: _duka_get(sym, d), days))
-    failed = sum(1 for _, raw in got if raw is None)
-    have = [(d, raw) for d, raw in got if raw]
-    print(f"{sym}: Dukascopy {len(have)} trading days downloaded, {len(days) - len(have) - failed} without data, {failed} failed", flush=True)
-    if failed > 0.05 * len(days) or len(have) < 0.5 * len(days) * 5 / 6:
+    time.sleep(8 * list(PRICE_RANGE).index(sym))               # stagger the 10 markets so they do not hit the server together
+    got, missing = _duka_fetch_all(sym, days, workers)
+    failed = len(missing)
+    have = [(d, got[d]) for d in sorted(got) if got[d]]
+    print(f"{sym}: Dukascopy {len(have)} trading days downloaded, {len(got) - len(have)} without data, {failed} failed", flush=True)
+    if failed > 0.03 * len(days) or len(have) < 0.5 * len(days) * 5 / 6:
         top = ", ".join(f"{k} x{v}" for k, v in sorted(DUKA_WHY.items(), key=lambda kv: -kv[1])[:3]) or "no detail"
         raise RuntimeError(f"Dukascopy download incomplete ({failed} failed, {len(have)} usable of {len(days)} days). Reasons: {top}")
+    if failed:
+        print(f"{sym}: WARNING {failed} days are missing (small gaps in the history)", flush=True)
     ts, cols = [], [[], [], [], []]
     for d, raw in have:
         if len(raw) % 24:
@@ -213,7 +238,7 @@ def download_dukascopy(sym, years, workers=8):
     m5 = fb.drop_flat_runs(m5, fb.FLAT_RUN["5m"])
     m5 = m5[m5.index + fb.DELTA["5m"] <= pd.Timestamp.now(tz="UTC")]
     info = {"source": "dukascopy", "scale": scale, "layout": "open,high,low,close = cols %d,%d,%d,%d" % (o, h, l, c),
-            "flat_removed": before - len(m5), "shift_hours": 0, "overlap_diff": None, "overlap_bars": 0}
+            "flat_removed": before - len(m5), "missing_days": failed, "shift_hours": 0, "overlap_diff": None, "overlap_bars": 0}
     # cross-check against Deriv's recent candles: catches a wrong price scale or a time offset
     try:
         ref = download_m5(sym, 0.08)
@@ -477,6 +502,9 @@ def cmd_report(a):
     diffs = [m["overlap_diff"] for m in metas if m.get("overlap_diff") is not None]
     hdr = f"📊 SMC backtest | mode {mode} | {span_years:.1f} years of M5 data ({'/'.join(sources)}) | {len(files)} markets | step {step} min"
     lines.append(hdr)
+    gaps = sum(m.get("missing_days", 0) for m in metas)
+    if gaps:
+        lines.append(f"Note: {gaps} trading days (all markets together) could not be downloaded and are missing from the history.")
     if diffs:
         lines.append(f"Data check vs Deriv's recent candles: median price difference up to {max(diffs):.3%} (tiny = good).")
     if span_years < 3:
